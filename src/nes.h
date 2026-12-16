@@ -239,6 +239,12 @@ struct Board {
 	// Writes to the PPU's registers ($2000-$3FFF), shown to a board that watches them (a CHR RAM lock
 	// set by writes to $2007) with the PPU caught up, just before the PPU takes them; NULL for none
 	void (*registerWrite)(struct NES*, uint16_t address, uint8_t value);
+	// A one-chip NES's own registers at $2010-$201F (mirrored every $20): registerWrite and
+	// registerRead take them, and the PPU doesn't see them
+	bool ownsRegisters2010;
+	uint8_t (*registerRead)(struct NES*, uint16_t address);
+	// Writes to $4014 the board's own DMA takes (returning true) instead of the CPU's
+	bool (*spriteDma)(struct NES*, uint8_t page);
 	// For a board watching every PPU address (not an MMC3's A12 filter) whose watch can't raise its IRQ:
 	// whether whole tiles may show it their fetches, in step()'s order, instead of dot by dot
 	bool (*tilesShowBus)(struct NES*);
@@ -268,6 +274,8 @@ struct Board {
 	int (*irqQuietDots)(struct NES*);
 	// The start of each line, while rendering (and line 240 to end the frame)
 	void (*scanline)(struct NES*, int line);
+	// scanline on lines 0-240 with rendering off too
+	bool scanlineBlank;
 	// The board's own sound, mixed with the APU's
 	int (*audio)(struct NES*);
 	// The same, voice by voice (ids[i] an enum Voice, levels[i] its share, summing to audio()); the
