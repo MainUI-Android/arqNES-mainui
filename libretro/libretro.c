@@ -85,8 +85,9 @@ static const char* parChosen(void);
 static void parWriteSave(bool now);
 static void setMemoryMaps(void);
 
-// The NES's 512 colours (palette index and emphasis), then from $1000 a VT03's 4096 (src/boards/onebus.c)
-static uint16_t palette565[0x2000];
+// The NES's 512 colours (palette index and emphasis), from $1000 a VT03's 4096 and from $8000 a VT369's
+// 15-bit RGB (src/boards/onebus.c)
+static uint16_t palette565[0x10000];
 
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -102,11 +103,11 @@ static void convertPicture(uint16_t* out, const uint16_t* in, int count) {
 	for (; i + 16 <= count; i += 16) {
 		uint16x8_t const a = vld1q_u16(in + i), b = vld1q_u16(in + i + 8);
 		int const first = (in[i] >> 6) & 7;
-		uint16x8_t const mask = vdupq_n_u16(0x1FC0), want = vdupq_n_u16(first << 6);
+		uint16x8_t const mask = vdupq_n_u16(0xFFC0), want = vdupq_n_u16(first << 6);
 		uint16x8_t const same = vandq_u16(vceqq_u16(vandq_u16(a, mask), want), vceqq_u16(vandq_u16(b, mask), want));
 		if (vminvq_u16(same) != 0xFFFF) {
 			for (int k = 0; k < 16; k++) {
-				out[i + k] = palette565[in[i + k] & 0x1FFF];
+				out[i + k] = palette565[in[i + k]];
 			}
 			continue;
 		}
@@ -120,13 +121,13 @@ static void convertPicture(uint16_t* out, const uint16_t* in, int count) {
 		vst2q_u8((uint8_t*) (out + i), pixels);
 	}
 	for (; i < count; i++) {
-		out[i] = palette565[in[i] & 0x1FFF];
+		out[i] = palette565[in[i]];
 	}
 }
 #else
 static void convertPicture(uint16_t* out, const uint16_t* in, int count) {
 	for (int i = 0; i < count; i++) {
-		out[i] = palette565[in[i] & 0x1FFF];
+		out[i] = palette565[in[i]];
 	}
 }
 #endif
@@ -793,6 +794,10 @@ static void vtPalette(void) {
 		int b = (int) (31 * fminf(fmaxf(rgb[2], 0), 1) + 0.5f);
 		palette565[0x1000 | c] = (uint16_t) (r << 11 | g << 5 | b);
 	}
+	for (int c = 0; c < 0x8000; c++) {
+		int g = c >> 5 & 31;
+		palette565[0x8000 | c] = (uint16_t) ((c >> 10) << 11 | (g << 1 | g >> 4) << 5 | (c & 31));
+	}
 }
 
 static void buildPalette(int which) {
@@ -1185,6 +1190,8 @@ static bool allowOpposing;
 static bool leftStickDpad;
 static unsigned turboFrame;
 static int fourPlayers, expansion, zapperAim, zapperSpeed = 100;
+// What a MAME set needs beyond its image
+static struct ArcadeSetup arcadeSetup;
 static int motionSensor, motionSpeed = 100, motionRotation, stickInvert, motionInvert;
 static bool motionWhole;
 static int vsSwap;
@@ -1508,9 +1515,19 @@ static void readDevices(void) {
 	}
 	in->fourScore = players == 1;
 	in->expansion = players == 2 ? EXPANSION_HORI : (uint8_t) port;
+	in->padsEndLow = arcadeSetup.controls != ARCADE_PADS;
+	if (arcadeSetup.controls > ARCADE_BUILT_IN_PADS) {
+		static const uint8_t controls[] = { EXPANSION_NONE, EXPANSION_NONE, EXPANSION_VT_SENSOR, EXPANSION_VT_PINBALL,
+			EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION };
+		in->expansion = controls[arcadeSetup.controls];
+	}
 	for (unsigned port = 0; port < 2; port++) {
 		nes.pads[port] = in->device[port] == DEVICE_PAD ? readPad(port) : 0;
 		in->pads[port] = fourPlayers ? readPad(port + 2) : 0;
+	}
+	// The pinball and mahjong panel are read whole, in place of the controllers' reports
+	if (arcadeSetup.controls == ARCADE_PINBALL || arcadeSetup.controls == ARCADE_MAHJONG) {
+		in->device[0] = in->device[1] = DEVICE_NONE;
 	}
 	in->mic = in->device[1] == DEVICE_PAD && input_state_cb(1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
 	if (nes.cart.vs) {
@@ -1806,7 +1823,8 @@ void retro_run(void) {
 		runNsf();
 		return;
 	}
-	if (nes.board == &boardYuxing || nes.input.expansion == EXPANSION_KEYBOARD) {
+	if (nes.board == &boardYuxing || nes.input.expansion == EXPANSION_KEYBOARD
+		|| nes.input.expansion == EXPANSION_VT_MAHJONG) {
 		memset(nes.keys, 0, sizeof(nes.keys));
 		for (unsigned key = 1; key < RETROK_LAST; key++) {
 			if (input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, key)) {
@@ -2005,7 +2023,7 @@ static bool unpackArchive(const char* path, const uint8_t** data, size_t* size) 
 	}
 	struct Chips own;
 	readChips(path, &own);
-	unpacked = arcadeBuild(own.chips, own.count, name, parentChips, size);
+	unpacked = arcadeBuild(own.chips, own.count, name, parentChips, size, &arcadeSetup);
 	freeChips(&own);
 	freeChips(&parent);
 	*data = unpacked;
@@ -2992,6 +3010,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	size_t size;
 	free(unpacked);
 	unpacked = NULL;
+	arcadeSetup = (struct ArcadeSetup) { ARCADE_PADS, OPCODE_SWAP_NONE };
 	if (empty) {
 		data = noCartridge(&size);
 	} else if (!unpack(game, &data, &size)) {
@@ -3069,6 +3088,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		}
 	}
 	loaded = true;
+	nes.cpu.opcodeSwap = arcadeSetup.opcodeSwap;
 	genieOptionWas = optionIs(environ_cb, "arq_nes_game_genie", "On");
 	if (genieOptionWas && genieOverFits()) {
 		genieOverPut(true);

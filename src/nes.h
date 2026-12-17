@@ -25,9 +25,14 @@ enum { IRQ_FRAME = 1, IRQ_DMC = 2, IRQ_MAPPER = 4, IRQ_FDS = 8, IRQ_DUAL = 16 };
 
 struct NES;
 
+// Opcode bits a scrambled one-chip NES swaps as it fetches them
+enum { OPCODE_SWAP_NONE, OPCODE_SWAP_5_6, OPCODE_SWAP_1_4, OPCODE_SWAP_OFF = 0x80 };
+
 struct Cpu {
 	uint16_t pc;
 	uint8_t a, x, y, s, p;
+	// A scrambled one-chip NES's opcode fetch (OPCODE_SWAP_*), with bit 7 set while it's switched off
+	uint8_t opcodeSwap;
 	uint64_t cycles;
 	uint8_t irqLine;
 	bool nmiLine, nmiPrevLine, opcodeCycle;
@@ -239,9 +244,9 @@ struct Board {
 	// Writes to the PPU's registers ($2000-$3FFF), shown to a board that watches them (a CHR RAM lock
 	// set by writes to $2007) with the PPU caught up, just before the PPU takes them; NULL for none
 	void (*registerWrite)(struct NES*, uint16_t address, uint8_t value);
-	// A one-chip NES's own registers at $2010-$201F (mirrored every $20): registerWrite and
-	// registerRead take them, and the PPU doesn't see them
-	bool ownsRegisters2010;
+	// A one-chip NES's own registers in $2000-$3FFF (such as $2010-$201F, mirrored every $20): true for
+	// those, which registerWrite and registerRead take and the PPU doesn't see; NULL for none
+	bool (*ownsRegister)(struct NES*, uint16_t address);
 	uint8_t (*registerRead)(struct NES*, uint16_t address);
 	// Writes to $4014 the board's own DMA takes (returning true) instead of the CPU's
 	bool (*spriteDma)(struct NES*, uint8_t page);
@@ -346,7 +351,10 @@ enum { MAX_CHEATS = 128 };
 
 // Controller ports and the Famicom expansion port (input.c)
 enum { DEVICE_PAD, DEVICE_ZAPPER, DEVICE_PADDLE, DEVICE_POWER_PAD, DEVICE_NONE };
-enum { EXPANSION_NONE, EXPANSION_HORI, EXPANSION_PADDLE, EXPANSION_MAT, EXPANSION_KEYBOARD };
+// The VT sets' own controls come in as expansions: wireless sensors, pinball, a mahjong panel, motion
+// sensors on the chip's extra inputs
+enum { EXPANSION_NONE, EXPANSION_HORI, EXPANSION_PADDLE, EXPANSION_MAT, EXPANSION_KEYBOARD, EXPANSION_VT_SENSOR,
+	EXPANSION_VT_PINBALL, EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION };
 
 // What the frontend plugged in and holds: players 3 and 4 (pads), the Zapper's aim (-1 off the
 // screen), the paddle's button, the Power Pad's 12 buttons
@@ -356,6 +364,8 @@ struct InputConfig {
 	uint8_t expansion;
 	uint8_t pads[2];
 	bool mic;
+	// Pads that report 0 after their 8 buttons, not 1
+	bool padsEndLow;
 	int16_t zapperX, zapperY;
 	bool zapperTrigger;
 	bool paddleButton;
@@ -374,6 +384,9 @@ struct InputState {
 	bool keyboardColumn, keyboardEnable;
 	uint8_t lastWrite;
 	uint8_t vsCounter;
+	// The VT pinball's plunger (reads into its low or high stretch, and whether high), or the mahjong
+	// panel's row
+	uint8_t vtCount, vtHigh;
 };
 
 struct Cheat {
@@ -431,6 +444,9 @@ struct NES {
 	RUN_POINTER(uint8_t* prgPages[16], prgPagesSlot[16]);
 	bool prgWritable[16];
 	uint16_t readHooks;
+	// A VT09 or later one-chip NES: 4 KB of CPU RAM, $0800-$0FFF kept after the work RAM's 8 KB. A VT369
+	// reads its internal ROM at $1000-$1FFF, a copy kept 4 KB further on
+	bool ram4k, internalRom;
 	// $0000-$3FFF on the PPU bus in 1 KB pages
 	RUN_POINTER(uint8_t* chrPages[16], chrPagesSlot[16]);
 	bool chrWritable[16];
@@ -574,6 +590,20 @@ static inline bool nesOverclockHold(struct NES* nes, int line) {
 uint32_t inputReport(struct NES*, int port);
 void inputLatch(struct NES*);
 uint8_t inputBits(struct NES*, int port);
+// The CPU RAM byte at address ($0000-$1FFF)
+static inline uint8_t* nesRam(struct NES* nes, uint16_t address) {
+	if (nes->ram4k) {
+		if (nes->internalRom && (address & 0x1000)) {
+			return &nes->cart.wram[0x3000 | (address & 0xFFF)];
+		}
+		if (address & 0x0800) {
+			return &nes->cart.wram[0x2000 | (address & 0x7FF)];
+		}
+	}
+	return &nes->ram[address & 0x7FF];
+}
+// Bits MAME leaves to chance on the VT sets' controls, from the cycle count so a state replays them
+uint8_t inputNoise(struct NES*);
 uint8_t vsProtectionRead(struct NES*, uint16_t address);
 void inputWrite(struct NES*, uint8_t value);
 

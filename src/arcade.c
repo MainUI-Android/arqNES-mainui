@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "arcade.h"
+#include "nes.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,12 @@ struct ArcadeSet {
 	uint8_t header[16];
 	uint32_t size;
 	uint16_t first, count;
+};
+
+struct ArcadeVariant {
+	const char* name;
+	int controls;
+	uint8_t opcodeSwap;
 };
 
 #include "arcade-sets.inc"
@@ -53,7 +60,7 @@ static int found(const struct ArcadeSet* set, const struct ArcadePiece* pieces, 
 }
 
 uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name,
-	const struct ArcadeChip* (*parentChips)(const char* set, int* count), size_t* imageSize) {
+	const struct ArcadeChip* (*parentChips)(const char* set, int* count), size_t* imageSize, struct ArcadeSetup* setup) {
 	// The set by its name, else the one most of whose chips are here
 	const struct ArcadeSet* set = NULL;
 	const struct ArcadePiece* pieces = NULL;
@@ -100,6 +107,14 @@ uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name
 	if (image) {
 		memcpy(image, set->header, 16);
 		*imageSize = 16 + set->size;
+		setup->controls = pieces == vtPieces ? ARCADE_BUILT_IN_PADS : ARCADE_PADS;
+		setup->opcodeSwap = OPCODE_SWAP_NONE;
+		for (size_t i = 0; i < sizeof(vtVariants) / sizeof(vtVariants[0]); i++) {
+			if (!strcmp(set->name, vtVariants[i].name)) {
+				setup->controls = vtVariants[i].controls;
+				setup->opcodeSwap = vtVariants[i].opcodeSwap;
+			}
+		}
 	}
 	return image;
 }

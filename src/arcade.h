@@ -13,8 +13,19 @@ struct ArcadeChip {
 	size_t size;
 };
 
-// A MAME VS. System or PlayChoice-10 set as an NES 2.0 image (free() it), or NULL. name is the set's
-// file name without its extension, if known; parentChips gives another set's chips (a clone may keep
-// only its own and need its parent's), or NULL.
+// What a set is played with: controllers, a plug-and-play set's own pads (reporting 0 after their 8
+// buttons, as MAME's VT sets do) or its other controls
+enum { ARCADE_PADS, ARCADE_BUILT_IN_PADS, ARCADE_SENSOR, ARCADE_PINBALL, ARCADE_MAHJONG, ARCADE_MOTION };
+
+// What a set needs beyond its image: its ARCADE_* controls, and the opcode bits its CPU swaps as it
+// fetches them (OPCODE_SWAP_*)
+struct ArcadeSetup {
+	int controls;
+	uint8_t opcodeSwap;
+};
+
+// A MAME VS. System, PlayChoice-10 or VT set as an NES 2.0 image (free() it), or NULL. name is the
+// set's file name without its extension, if known; parentChips gives another set's chips (a clone may
+// keep only its own and need its parent's), or NULL. setup gets what else the set needs.
 uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name,
-	const struct ArcadeChip* (*parentChips)(const char* set, int* count), size_t* imageSize);
+	const struct ArcadeChip* (*parentChips)(const char* set, int* count), size_t* imageSize, struct ArcadeSetup* setup);

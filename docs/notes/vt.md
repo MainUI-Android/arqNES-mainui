@@ -1,7 +1,7 @@
-# V.R. Technology VT02/VT03 ("OneBus", NES 2.0 mapper 256)
+# V.R. Technology VT02/VT03/VT09/VT369 ("OneBus", NES 2.0 mapper 256)
 
 Behaviour notes for arqNES's OneBus board, gathered from MAME 0.289's `nes_vt_soc.cpp`,
-`ppu2c0x_vt.cpp` and `nes_vt02_vt03.cpp` (BSD-3-Clause) and the NESdev wiki's NES 2.0 Mapper 256
+`ppu2c0x_vt.cpp`, `nes_vt02_vt03.cpp` and `nes_vt09.cpp` (BSD-3-Clause) and the NESdev wiki's NES 2.0 Mapper 256
 page. No code is taken from either.
 
 ## Memory
@@ -9,6 +9,8 @@ page. No code is taken from either.
 - One flash chip (1-32 MB) holds program and graphics. The CPU sees it in four 8 KB windows at
   $8000-$FFFF; the PPU fetches its pattern data from the same chip.
 - $0000-$07FF RAM (mirrored to $1FFF), $6000-$7FFF RAM.
+- VT09 and later (NES 2.0 extended console types 8-10): $0000-$0FFF RAM, mirrored to $1FFF. arqNES
+  keeps the second 2 KB after the work RAM's 8 KB.
 - $2000-$2007 are the usual PPU registers (mirrored every $20, not every 8); $2010-$201F are the
   SoC's own and don't touch the PPU's.
 
@@ -45,9 +47,10 @@ page. No code is taken from either.
 ## Timer IRQ
 
 - $4101 latch, $4102 reload and start, $4103 disable (and acknowledge), $4104 enable.
-- $410B bit 7 clocks it from PPU A12 (0) or horizontal sync (1). MAME counts it once a line before
-  line 224, with rendering off too: it decrements and, once below zero with the IRQ enabled and the
-  picture shown, holds the CPU's IRQ until $4103.
+- $410B bit 7 clocks it from PPU A12 (0) or horizontal sync (1). MAME counts it once a line, as each
+  of lines 0-223 ends, with rendering off too: it decrements and, once below zero with the IRQ enabled
+  and the picture shown, holds the CPU's IRQ until $4103. arqNES counts at dot 0 of lines 1-224 and
+  tells the CPU how long the IRQ stays quiet, so a game waiting mid-frame takes it on its line.
 
 ## VT03 graphics
 
@@ -71,9 +74,80 @@ page. No code is taken from either.
 - $4034: bit 0 target ($2004 or $2007), bits 1-3 length (0: 256, 4-7: 16, 32, 64, 128), bits 4-7 the
   low nibble of the source address. $4014 then copies from page:nibble0. MAME does the copy at once;
   through the CPU's cycles, a game's four 256-byte nametable copies run past vblank.
-- NTSC chips copying to the palette skip the first byte unless $2011 bit 7 is set.
+- NTSC VT02/VT03 chips copying to the palette skip the first byte unless $2011 bit 7 is set; VT09
+  copies alike in NTSC and PAL.
+- The copy drives the source onto the address bus, so DMC fetches and $4016-$401F reads see it.
+
+## Scrambled chips
+
+- NES 2.0 submappers 1-5 (FCEUmm's and MAME's orders agree): which bank of $2012-$2017 each of those
+  addresses reaches (1 and 5: 1 0 5 4 3 2; 3: 5 4 3 2 0 1; 4: 2 5 0 4 3 1), MMC3 commands 0-5 reversed
+  (1), $4107/$4108 and commands 6/7 swapped (2).
+- MAME's Waixing chips are submapper 5, or 1 with its $8000 order; Power Joy 2, Hummer 3, Sports 4.
+- Some chips swap opcode bits 5 and 6 as they're fetched (MAME's VH2009 sets). No NES 2.0 submapper
+  names this, so the arcade set list carries it.
+
+## VT369 (extended console type 10)
+
+From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp` and `m6502_swap_op_d5_d6.cpp`.
+
+- $0000-$0FFF RAM; $1000-$1FFF the chip's 4 KB internal ROM (0 without one), carried as NES 2.0
+  misc ROM. arqNES keeps a copy after the second 2 KB of RAM and the sound RAM ($4800-$4FFF, 2 KB).
+- Opcode swaps: bits 5 and 6, or bits 1 and 4, on at reset; $4169 = 1 switches it off, 0 on.
+- $2008-$3FFF aren't mirrors: $2008, $2010-$201F, $2020-$2024, $2040-$2049, $2050 registers, $3000-$3FFF
+  the name tables.
+- $4130-$4137 (again at $4138): writing $4135 multiplies $4130-1 by $4134-5 into $4130-3; writing
+  $4137 divides $4130-3 by $4136-7, quotient to $4130-3, remainder to $4134-5.
+- $411C bit 6: program bank $4112 at $6000 instead of RAM. Bit 7: the CPU at 3x and the new DMA
+  ($4014 with $4024 as the low source byte, 2-256 bytes).
+- Reads MAME gives fixed values: $415C $F0, $41B7 4, $4199 2 (serial ready); $418A random.
+- $4160-$4161 (12 bits): where the chip sees the flash start, in 8 KB, for program and graphics.
+- $4034 also sets the new DMA's low source byte to its top four bits unless $201D bit 0 is set.
+- With $2010 bit 7 set the palette's two halves are 15-bit RGB (blue in bits 0-4, red in 10-14).
+
+### New video modes ($201E set)
+
+- Tiles are packed, not planar: 4 bits a pixel (low nibble first, 32 bytes a tile) or with $201C's
+  low bits 2, 8 bits (64 bytes). They come from the flash at $2020-$2021 x 8 KB, plus the attribute
+  bits x 8 KB (16 KB for 8 bits); the pattern table bit in $2000 is ignored. $201C bit 2 is high
+  resolution, which MAME draws by taking every other pixel and line of 16x16 8-bit tiles.
+- Colours come from a separate 1 KB palette at PPU $3C00-$3FFF, written through $2007 and the VRAM
+  DMA: two bytes of 15-bit RGB a pen, $3C00 for tiles (the pixel value, 0 drawn too) and $3E00 for
+  sprites (4-bit pixels add the palette x 16). arqNES keeps it after the internal ROM.
+- OAM is 512 bytes: $2004 and the OAM DMA write the half $2008 bit 0 picks, flipping it as the
+  address wraps. 128 sprites, 4 bytes each, or with $201E bit 2 four tables of 128 (Y, tile,
+  attributes, X). Attribute bits 2-4 are tile bits 8-10, bits 0-1 the palette. With $201D bit 3 set,
+  bit 5 is palette bit 2 and bits 6/7 make X/Y negative; otherwise bit 5 puts the sprite behind
+  tiles. Sprites are 8 pixels of 8 bits, 16 high with the tables; $201D bit 1 makes them 16 pixels
+  of 4 bits, and with the tables, $201D bit 2 clear and $201C bit 4 set they're 4 bits from 32-byte
+  tiles. The first sprite drawn on a pixel wins; none are dropped. Pattern data starts at
+  $2022-$2023 x 8 KB. In high resolution 64 sprites of 8 bytes (Y, tile low/high, size and depth,
+  palette, X), 4-32 pixels each way.
+
+## Mirroring
+
+- $4106 bit 1 maps all four name tables to the page in bit 0 for reads only; writes still go to
+  vertical (bit 0 clear) or horizontal mirroring.
+
+## Power-on and controls
+
+- The chip's SDK sample reads RAM it never wrote and expects it zero, as MAME starts it.
+- MAME's built-in pads report 0 after their 8 buttons. With 1s, as an NES pad gives, DMC fetches that
+  land on a $4016 read show a press on a menu that reads the pad once.
+- MAME leaves the DMC IRQ unconnected; arqNES raises it as the 2A03 does.
+- Per MAME's driver classes: wireless sensor sets read changing bits 3-4 on $4017; motion sensor
+  sets changing values on $410F; the pinball reads a
+  plunger pulse on $4016 bit 0 (low for as long as it's pulled, then high for 5 reads), Select on bit
+  1, and Start, both flippers, $4016's last bit 2 inverted and a changing bit on $4017 bits 0-4; the
+  mahjong panel has 10 rows, the first selected by $4016 bit 0 and the next by bit 1 falling, each
+  row's first four keys on $4017 bits 1-4 with bit 1 low and its last four with it high.
+  The changing bits come from a hash of the CPU cycle count, so a state replays them.
 
 ## Not yet
 
-- Scrambled register orders (submappers), $410D-$410F extra I/O, the RS232 port, one-page mirroring
-  for rendering only (MAME keeps writes on H/V), inputs some sets read from $4017 bits 3-4.
+- $410D-$410F extra I/O beyond the motion sensors: the pinball's nudge, two sets' extra buttons and
+  DIP switches. One set's pad wired in another bit order. The RS232 port.
+- VT369: the sound CPU, which several menus wait for; the 3x CPU clock; LCD sizes ($2040-$2049);
+  the name tables of two bytes a tile; sets on banked or serial flash.
+- Sets MAME rearranges as it loads, or maps with RAM in the graphics space, and one whose TV part
+  reads its handheld through $4017 in a way MAME doesn't know either.
