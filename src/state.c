@@ -39,6 +39,8 @@ static void buffers(struct NES* nes, uint8_t* base[BUFFERS], uint32_t size[BUFFE
 	size[BUF_VRAM] = nes->cart.vramSize;
 }
 
+// A pointer as a tag: the buffer in bits 24-26, the offset in bits 0-23 and 27-31 (512 MB; states from
+// before the top bits held only 16 MB have them clear)
 static uint32_t encode(struct NES* nes, const uint8_t* p) {
 	uint8_t* base[BUFFERS];
 	uint32_t size[BUFFERS];
@@ -48,7 +50,8 @@ static uint32_t encode(struct NES* nes, const uint8_t* p) {
 	}
 	for (int i = 1; i < BUFFERS; i++) {
 		if (base[i] && p >= base[i] && p < base[i] + size[i]) {
-			return (uint32_t) i << 24 | (uint32_t) (p - base[i]);
+			uint32_t const offset = (uint32_t) (p - base[i]);
+			return (uint32_t) i << 24 | (offset & 0xFFFFFF) | (offset >> 24) << 27;
 		}
 	}
 	return 0;
@@ -60,7 +63,7 @@ static bool decode(struct NES* nes, uint32_t tag, uint32_t page, uint8_t** p) {
 	uint8_t* base[BUFFERS];
 	uint32_t size[BUFFERS];
 	buffers(nes, base, size);
-	uint32_t const which = tag >> 24, offset = tag & 0xFFFFFF;
+	uint32_t const which = tag >> 24 & 7, offset = (tag & 0xFFFFFF) | (tag >> 27) << 24;
 	*p = NULL;
 	if (which == BUF_NONE) {
 		return !offset;
@@ -314,6 +317,7 @@ static const struct StateBool machineBools[] = {
 	MACHINE_BOOL(skipPixels), MACHINE_BOOL(busA12Shown), MACHINE_BOOL(prgWritable), MACHINE_BOOL(chrWritable),
 	MACHINE_BOOL(watchPpuBus), MACHINE_BOOL(ppuReadHook), MACHINE_BOOL(hasJumper), MACHINE_BOOL(overclockHolding),
 	MACHINE_BOOL(frameDone), MACHINE_BOOL(vsRamAccess), MACHINE_BOOL(ram4k), MACHINE_BOOL(internalRom),
+	MACHINE_BOOL(cpuFast),
 };
 
 // Whether a state's cartridge is shaped as this run's: one for another, or from a build that sized it
@@ -330,11 +334,13 @@ static bool sameShape(const struct Cart* state, const struct Cart* run) {
 // The machine's own fields in a state, against what it can hold
 static bool machineChecked(struct NES* s) {
 	stateBools(s, machineBools, sizeof(machineBools) / sizeof(machineBools[0]));
-	// The region's clocks are those nesSetRegion() gives it (they divide), with each phase inside them
+	// The region's clocks are those nesSetRegion() gives it (they divide), or an NTSC VT369's fast
+	// mode's, with each phase inside them
 	static const int periods[3][2] = { { 12, 4 }, { 16, 5 }, { 15, 5 } };
 	int region;
 	memcpy(&region, &s->region, sizeof(region));
-	if (!within(region, REGION_NTSC, REGION_DENDY) || s->cpuPeriod != periods[region][0] ||
+	if (!within(region, REGION_NTSC, REGION_DENDY) || (s->cpuFast && region != REGION_NTSC) || s->cpuThird > 2 ||
+		s->cpuPeriod != (s->cpuFast ? 4 : periods[region][0]) ||
 		s->ppuPeriod != periods[region][1] || !within(s->cpuClock, 0, s->cpuPeriod) ||
 		!within(s->ppuClock, 0, s->ppuPeriod) || !within(s->ppuCpuClock, 0, s->cpuPeriod - 1)) {
 		return false;
@@ -491,7 +497,7 @@ bool nesLoadState(struct NES* nes, const void* data, size_t size) {
 	nes->boardQuiet = nes->board->cpuCycles ? 0 : 0xFFFF;
 	// As this build works it out, whatever the build that saved it did (an older one stepped the
 	// Disk System's every cycle)
-	nes->slowCycles = nes->ppuEveryCycle || nes->board->cpuCycle || nes->exactTiming;
+	nes->slowCycles = nes->ppuEveryCycle || nes->board->cpuCycle || nes->exactTiming || nes->cpuFast;
 	nes->quietGranted = nes->quietBudget;
 	nes->busShown = false;
 	const uint8_t* in = (const uint8_t*) data + sizeof(struct StateHeader) + sizeof(struct NES) + 32 * sizeof(uint32_t);

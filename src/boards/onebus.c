@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "board.h"
+#include "vtsound.h"
 
 // V.R. Technology's VT02/VT03 "OneBus" (256): an NES on one chip whose program and pattern data share
 // one flash. Bank registers at $4100-$410B, pattern banks at $2012-$201A, MMC3-like writes at
@@ -27,6 +28,9 @@ struct OneBus {
 	uint8_t alu[8];
 	uint8_t r41x[256];
 	uint8_t dmaLow;
+	struct VtSound sound;
+	// The LCD window $2040-$2049 chose, an index into lcdModes plus one (0 for the whole picture)
+	uint8_t lcd;
 };
 
 #define OB STATE(OneBus)
@@ -425,8 +429,17 @@ static void vt369Write(struct NES* nes, uint16_t address, uint8_t value) {
 	if (address == 0x4024) {
 		s->dmaLow = value;
 	} else if (address >= 0x4800 && address <= 0x4FFF) {
+		nesBoardSync(nes);
+		vtSoundWake(&s->sound);
 		nes->cart.wram[0x2800 | (address & 0x7FF)] = value;
 	} else if (address >= 0x410C && address <= 0x41FF) {
+		if (address == 0x4162) {
+			nesBoardSync(nes);
+			vtSoundControl(&s->sound, nes, value);
+		}
+		if (address == 0x411C) {
+			nesSetCpuFast(nes, value & 0x80);
+		}
 		s->r41x[address & 0xFF] = value;
 		int alu = address >= 0x4130 && address <= 0x4137 ? address - 0x4130 : address >= 0x4138 && address <= 0x413D ? address - 0x4138 : -1;
 		if (alu >= 0) {
@@ -556,6 +569,27 @@ static uint8_t* vt369Nametable(struct NES* nes, uint16_t address) {
 	return &nes->chrPages[v >> 10][v & 0x3FF];
 }
 
+// The LCD windows MAME knows, by all ten of $2040-$2049; other values show the whole picture
+static const struct {
+	uint8_t width, height, regs[10];
+} lcdModes[] = {
+	{ 160, 128, { 0xA0, 0xFF, 0x00, 0x40, 0xFF, 0x04, 0x00, 0xA8, 0x04, 0x0F } },
+	{ 200, 200, { 0xDC, 0xFF, 0x00, 0x58, 0xFF, 0x04, 0x10, 0xA8, 0x04, 0x00 } },
+	{ 128, 160, { 0x80, 0x80, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xAA, 0x08, 0x00 } },
+	{ 128, 160, { 0x80, 0xFF, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xA6, 0x04, 0x00 } },
+	{ 128, 160, { 0x80, 0x3F, 0x00, 0x50, 0xFF, 0x69, 0x00, 0x54, 0x08, 0x00 } },
+	{ 128, 160, { 0x80, 0xFE, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xA8, 0x04, 0x00 } },
+};
+
+static uint8_t lcdMode(const uint8_t* regs) {
+	for (unsigned i = 0; i < sizeof(lcdModes) / sizeof(lcdModes[0]); i++) {
+		if (!memcmp(regs, lcdModes[i].regs, 10)) {
+			return (uint8_t) (i + 1);
+		}
+	}
+	return 0;
+}
+
 // $2010-$201F, which the PPU doesn't see, and a VT369's other registers
 static void onebusRegisterWrite(struct NES* nes, uint16_t address, uint8_t value) {
 	struct OneBus* s = OB;
@@ -576,6 +610,9 @@ static void onebusRegisterWrite(struct NES* nes, uint16_t address, uint8_t value
 			s->r202x[address - 0x2020] = value;
 		} else if (address >= 0x2040 && address <= 0x2049) {
 			s->r204x[address - 0x2040] = value;
+			if (address == 0x2049) {
+				s->lcd = lcdMode(s->r204x);
+			}
 		} else if (address == 0x2050) {
 			s->r2050 = value;
 		} else if (address >= 0x3000) {
@@ -652,6 +689,7 @@ static bool onebusDma(struct NES* nes, uint8_t page) {
 static uint8_t vt369Read(struct NES* nes, uint16_t address) {
 	struct OneBus* s = OB;
 	if (address >= 0x4800 && address <= 0x4FFF) {
+		nesBoardSync(nes);
 		return nes->cart.wram[0x2800 | (address & 0x7FF)];
 	}
 	if (address >= 0x4130 && address <= 0x413D) {
@@ -771,6 +809,9 @@ static void onebusReset(struct NES* nes, bool hard) {
 		if (nes->cart.wramSize >= 0x5000) {
 			memset(nes->cart.wram + EXT_PALETTE, 0, 0x1000);
 		}
+		if (nes->cart.wramSize >= 0x7000) {
+			memset(nes->cart.wram + 0x5000, 0, 0x2000);
+		}
 	}
 	memset(s, 0, sizeof(*s));
 	nes->ram4k = vt09(nes) && nes->cart.wramSize >= 0x3000;
@@ -795,8 +836,18 @@ static void onebusReset(struct NES* nes, bool hard) {
 
 static bool onebusLoaded(struct NES* nes, const uint8_t* extra) {
 	(void) extra;
-	static const struct StateBool bools[] = { STATE_BOOL(struct OneBus, running), STATE_BOOL(struct OneBus, irqOn) };
+	static const struct StateBool bools[] = { STATE_BOOL(struct OneBus, running), STATE_BOOL(struct OneBus, irqOn),
+		STATE_BOOL(struct OneBus, sound.running), STATE_BOOL(struct OneBus, sound.irq), STATE_BOOL(struct OneBus, sound.jammed),
+		STATE_BOOL(struct OneBus, sound.idle), STATE_BOOL(struct OneBus, sound.marked), STATE_BOOL(struct OneBus, sound.wrote) };
 	stateBools(OB, bools, sizeof(bools) / sizeof(bools[0]));
+	struct VtSound* c = &OB->sound;
+	c->turn = c->turn < 2 ? 2 : c->turn > 0x1000 ? 0x1000 : c->turn;
+	c->since = c->since < 0 ? 0 : c->since > 0x1000 ? 0x1000 : c->since;
+	c->ahead = c->ahead < 0 ? 0 : c->ahead > 0x1000 << 16 ? 0x1000 << 16 : c->ahead;
+	c->timer = c->timer < 0 ? 0 : c->timer > 21477272 ? 21477272 : c->timer;
+	if (OB->lcd > sizeof(lcdModes) / sizeof(lcdModes[0])) {
+		OB->lcd = 0;
+	}
 	return true;
 }
 
@@ -804,5 +855,35 @@ const struct Board boardOneBus = {
 	.name = "OneBus", .reset = onebusReset, .write = onebusWrite, .read = onebusRead, .sync = onebusSync, .loaded = onebusLoaded,
 	.registerWrite = onebusRegisterWrite, .registerRead = onebusRegisterRead, .ownsRegister = onebusOwnsRegister,
 	.scanline = onebusScanline, .irqQuietDots = onebusIrqQuietDots, .scanlineBlank = true, .spriteDma = onebusDma,
+	.stateSize = sizeof(struct OneBus),
+};
+
+static void vt369Screen(struct NES* nes, int* width, int* height) {
+	const struct OneBus* s = OB;
+	*width = s->lcd ? lcdModes[s->lcd - 1].width : 0;
+	*height = s->lcd ? lcdModes[s->lcd - 1].height : 0;
+}
+
+static void vt369Cycles(struct NES* nes, int cycles) {
+	struct OneBus* s = OB;
+	vtSoundRun(&s->sound, nes, cycles, (uint32_t) relative(s) << 13);
+}
+
+static int vt369Quiet(struct NES* nes) {
+	(void) nes;
+	return 0xFFFE;
+}
+
+static int32_t vt369AudioSum(struct NES* nes, uint64_t first, uint64_t last, float sides[2]) {
+	(void) nes;
+	return cartLevelsSum(first, last, sides);
+}
+
+// A VT369, with its sound CPU
+const struct Board boardVt369 = {
+	.name = "OneBus", .reset = onebusReset, .write = onebusWrite, .read = onebusRead, .sync = onebusSync, .loaded = onebusLoaded,
+	.registerWrite = onebusRegisterWrite, .registerRead = onebusRegisterRead, .ownsRegister = onebusOwnsRegister,
+	.scanline = onebusScanline, .irqQuietDots = onebusIrqQuietDots, .scanlineBlank = true, .spriteDma = onebusDma,
+	.cpuCycles = vt369Cycles, .cpuQuiet = vt369Quiet, .audioSum = vt369AudioSum, .screen = vt369Screen,
 	.stateSize = sizeof(struct OneBus),
 };

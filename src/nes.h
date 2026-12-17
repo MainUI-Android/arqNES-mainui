@@ -281,6 +281,9 @@ struct Board {
 	void (*scanline)(struct NES*, int line);
 	// scanline on lines 0-240 with rendering off too
 	bool scanlineBlank;
+	// The part of the picture a handheld's LCD shows, from the top left (width 0 for all of it); NULL
+	// for none
+	void (*screen)(struct NES*, int* width, int* height);
 	// The board's own sound, mixed with the APU's
 	int (*audio)(struct NES*);
 	// The same, voice by voice (ids[i] an enum Voice, levels[i] its share, summing to audio()); the
@@ -420,8 +423,12 @@ struct NES {
 	// CPU cycles ahead known to be quiet with no interrupt about to change: ROM and RAM accesses
 	// just count down, and the clocks catch up when the run ends (quietGranted is where it started)
 	int quietBudget;
-	// Something needs every CPU cycle stepped in full: exact timing or a board hook
+	// Something needs every CPU cycle stepped in full: exact timing, a board hook or the fast mode
 	bool slowCycles;
+	// A VT369's fast mode ($411C bit 7): the CPU at three times its clock (cpuPeriod 4), the APU and
+	// the board's clock on the cycles where cpuThird is 0. In what was padding.
+	bool cpuFast;
+	uint8_t cpuThird;
 	// APU cycles the CPU has passed but the APU hasn't run, and how many can pass before it must
 	int apuPending, apuQuiet;
 	bool ppuEveryCycle;
@@ -535,6 +542,7 @@ void nesRunFrameDual(struct NES*, uint16_t* subPicture);
 void nesResetDual(struct NES*, bool hard);
 void nesFree(struct NES*);
 void nesSetRegion(struct NES*, enum Region);
+void nesSetCpuFast(struct NES*, bool fast);
 
 // state.c
 // A loaded state's bools, as where each lies and how many in a row: read as bytes and made 0 or 1, as
