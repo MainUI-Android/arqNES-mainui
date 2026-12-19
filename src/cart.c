@@ -438,9 +438,9 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 	cart->wramSize = (cart->wramSize + 0xFFF) & ~0xFFFu;
 	// A VT09, VT32 or VT369 one-chip NES (NES 2.0's extended console types 8-10) keeps its second 2 KB of
 	// CPU RAM after the work RAM's 8 KB; a VT369 its sound RAM, internal ROM, extended palette, OAM's
-	// second half and its sound CPU's RAM after that
+	// second half and its sound CPU's RAM after that, and a board's EEPROM (byte 13's high nibble 10) last
 	if (cart->mapper == 256 && nes2 && (h[7] & 3) == 3 && (h[13] & 0x0F) >= 8 && (h[13] & 0x0F) <= 10) {
-		uint32_t need = (h[13] & 0x0F) == 10 ? 0x7000 : 0x3000;
+		uint32_t need = (h[13] & 0x0F) != 10 ? 0x3000 : h[13] >> 4 == 10 ? 0x8000 : 0x7000;
 		cart->wramSize = cart->wramSize < need ? need : cart->wramSize;
 	}
 	// Kaiser's KS-7030 reads its 128 KB of PRG ROM by address, not through pages
@@ -450,8 +450,11 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 	// Short images are padded with open-bus-like 0xFF rather than refused
 	cart->prg = malloc(cart->prgSize);
 	uint32_t chrAlloc = cart->chrSize ? cart->chrSize : 0x2000;
-	cart->chr = calloc(1, chrAlloc);
-	if (!cart->prg || !cart->chr) {
+	// A one-chip NES's flash is both its PRG and its CHR: one copy serves both when the two are the same
+	bool shared = cart->mapper == 256 && chrFile && chrFile == prgFile && cart->chrSize == cart->prgSize
+		&& size > offset && size - offset >= (size_t) prgFile + chrFile;
+	cart->chr = shared ? NULL : calloc(1, chrAlloc);
+	if (!cart->prg || (!cart->chr && !shared)) {
 		cartFree(nes);
 		return false;
 	}
@@ -467,7 +470,15 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 
 	if (!cart->chrRam) {
 		have = size > offset ? size - offset : 0;
-		memcpy(cart->chr, data + offset, have < chrFile ? have : chrFile);
+		if (shared && !memcmp(cart->prg, data + offset, chrFile)) {
+			cart->chr = cart->prg;
+		} else if (shared && !(cart->chr = malloc(chrFile))) {
+			cartFree(nes);
+			return false;
+		}
+		if (cart->chr != cart->prg) {
+			memcpy(cart->chr, data + offset, have < chrFile ? have : chrFile);
+		}
 		offset += chrFile;
 	} else {
 		cart->chrSize = chrAlloc;
@@ -518,8 +529,10 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 }
 
 void cartFree(struct NES* nes) {
+	if (nes->cart.chr != nes->cart.prg) {
+		free(nes->cart.chr);
+	}
 	free(nes->cart.prg);
-	free(nes->cart.chr);
 	if (!nes->cart.wramBorrowed) {
 		free(nes->cart.wram);
 	}

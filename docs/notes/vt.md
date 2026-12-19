@@ -98,9 +98,15 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 - Opcode swaps: bits 5 and 6, or bits 1 and 4, on at reset; $4169 = 1 switches it off, 0 on.
 - $2008-$3FFF aren't mirrors: $2008, $2010-$201F, $2020-$2024, $2040-$2049, $2050 registers, $3000-$3FFF
   the name tables.
-- $2040-$2049 set up a handheld's LCD. Nobody knows what each means; MAME matches all ten, when
-  $2049 is written, against the values a few sets write, for a window from the top left (160x128,
-  128x160, or 200x200 as a guess). The frontend shows that window, with square pixels.
+- $2040-$2049 set up a handheld's LCD; no documentation of them is known. Every set traced writes
+  $2040 = the panel's width and $2043 = half its height: 160x128, 128x160 and 220x176 panels (one MAME
+  guessed at 200x200 is 220x176), and 240 lines on the TV consoles. With $2044 at $FF and $2042 at 0
+  the menus drawn for the panel fill its size from the top left exactly, one pixel a pixel. Other
+  values of the two come with pictures drawn for the whole screen, and MAME notes the handhelds
+  shrink those to the panel by dropping pixels; how $2041, $2042 and $2044 pick the pixels isn't
+  known (in two sets' 160x128 shrink, $2041 + $2042 = $60, the 96 columns dropped). $2045-$2049
+  aren't known either. arqNES shows the window when the panel has fewer than 240 lines, $2042 = 0
+  and $2044 = $FF, as $2049 is written, with square pixels; the whole picture otherwise.
 - $4130-$4137 (again at $4138): writing $4135 multiplies $4130-1 by $4134-5 into $4130-3; writing
   $4137 divides $4130-3 by $4136-7, quotient to $4130-3, remainder to $4134-5.
 - $411C bit 6: program bank $4112 at $6000 instead of RAM. Bit 7: the CPU at 3x and the new DMA
@@ -109,6 +115,33 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   with the APU and the sound CPU's clock on every third (NTSC only, as all these sets are).
 - Reads MAME gives fixed values: $415C $F0, $41B7 4, $4199 2 (serial ready); $418A random.
 - $4160-$4161 (12 bits): where the chip sees the flash start, in 8 KB, for program and graphics.
+- Ports: $414A and $414B with $4148 their direction, $4152 and $4153 with $4150 (bit set: output).
+  A port reads the last value written on its output bits and the pins on the rest; the directions read
+  back. Games change single bits with read-modify-write, so a port that reads $FF breaks them.
+- Boards wire some of the ports past the chip: to the flash's top address lines (A25 from $4152 or
+  $411E bit 0, A25-A26 from $41E6 bits 0-1, A24 from port $4139 bit 1 with $4138 its direction, the
+  chip's own addresses then wrapping within 16 MB), or to a chip. arqNES keeps which in NES 2.0 byte
+  13's high nibble (board/onebus.c vt369Bank()).
+- One protection chip is bit-banged like I2C: a start, a command byte and an 8-bit parameter each with
+  a ninth clock, a stop, 20 rising clocks in all; it then shifts out 256 minus the parameter with its
+  nibbles swapped. A table read from one such chip is exactly that, and the games check the answer the
+  same way.
+- A 24C04 EEPROM (512 bytes) on $4152 (bit 2 SCL, bit 3 SDA) and $4153 (bit 3 SDA in): device byte
+  $A0 with bit 1 the address's bit 8, 16-byte page writes, sequential reads. It's the set's save, blank
+  ($FF) at first; the game formats it and marks it with $AA $55 at $1FE. arqNES keeps it in work RAM
+  after the sound CPU's RAM (byte 13's high nibble 10).
+- Some boards' menus call the internal ROM where MAME's set lists none; arqNES takes it from another
+  set's files that list it. One board's 8-pin chip is taken as another's: its menu reads it with the
+  same routine for the same entries, and the two flashes share 124 of their 128 64 KB blocks. That's
+  an inference, not a dump.
+- An 8-pin serial ROM of 256 bytes: with its select low it takes an 8-bit command and after $20 or $30
+  shifts out its bytes from the first, a bit a rising clock. The menus copy it to RAM and run it.
+  arqNES carries its dump as misc ROM after the internal ROM's 4 KB.
+- One board with a serial ROM drives an ILI9335 LCD controller from the GPIO ports and takes the
+  panel's frame signal as an NMI each vertical blank while $2050 bit 0 is set, whatever $2000 bit 7
+  says. Its chip answers command $10 with one byte for the parameter after it (start, command, 8
+  clocks, parameter, 8 clocks out). Only the answers to the four parameters its menu sends are known,
+  from MAME's table of observed values; the chip's function isn't (byte 13's high nibble 9).
 - $4034 also sets the new DMA's low source byte to its top four bits unless $201D bit 0 is set.
 - With $2010 bit 7 set the palette's two halves are 15-bit RGB (blue in bits 0-4, red in 10-14).
 
@@ -129,7 +162,13 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   of 4 bits, and with the tables, $201D bit 2 clear and $201C bit 4 set they're 4 bits from 32-byte
   tiles. The first sprite drawn on a pixel wins; none are dropped. Pattern data starts at
   $2022-$2023 x 8 KB. In high resolution 64 sprites of 8 bytes (Y, tile low/high, size and depth,
-  palette, X), 4-32 pixels each way.
+  palette, X), 4-32 pixels each way. Writing a page to $4201 copies 512 bytes from it into the
+  whole OAM; menus in high resolution load their sprites only that way (MAME does the same and
+  marks it unconfirmed).
+- $201C = $12 with $201D = $09, $201E = $0F, $2020 bit 4 and $2022 = $08: name tables of two bytes a
+  tile (a 12-bit tile, 64 bytes a row in one 2 KB table, the vertical table 30 rows further), no
+  attributes, $2000's pattern table bit adding 256 tiles. The combination is from the one set that
+  uses it, the meaning from MAME's drawing of it.
 
 ### Sound CPU
 
@@ -153,6 +192,15 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   gone, before the CPU touches the sound RAM or $4162. A loop back to where it was with the same
   registers and nothing written passes in whole turns until the timer's next tick.
 
+## Chips with $4FFx registers
+
+- MAME's vt4ffx chips: a VT369's video and registers without its internal ROM, and GPIO at
+  $4FF0-$4FFA that the sets only write. They swap other opcode bits: 4 and 5, 6 and 7 with 1 and 2, 4
+  and 5 with 1 and 2, or 6 and 7, on at reset. $411C = $05 switches the swap off, $07 or $87 (bits
+  4-5) or $C5 (bits 6-7 and 1-2) on again; on these chips it sets neither the fast mode nor the $6000
+  bank, as MAME has it. The chips swapping bits 4-5, 6-7 with 1-2 or 6-7 keep the VT03's 12-bit
+  colours with $2010 bit 7 (their menus' art reads right only that way); the others have 15-bit RGB.
+
 ## VT32 (extended console type 9) and VT42xx
 
 - A VT42xx is a VT09 (console type 8) with $412C. A VT32 is a VT09 with more, below.
@@ -160,6 +208,12 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   the chip's own top bits over a 16 MB window (32 MB with only A25 wired). arqNES keeps the wiring in
   NES 2.0 byte 13's high nibble, which the standard leaves 0: 1 none, 2 bit 0 on A25, 3 bit 2 on A24, 4
   bit 1 on A24, 5 bits 0 and 1 on A25 and A24. $412C and $412D read a cartridge switch, 0 by default.
+- $412B is $412C's direction (bit clear: input; nesdev wiki, mapper 270). A VT09 handheld with a
+  cartridge slot writes $412B = $61 and reads $412C bit 2, a strap; high, it writes $C0, $A0, $80 to
+  $411E (write-only, an encryption control on later chips per mapper 296) and reads each back to pick
+  its LCD's setup, and with the last 0 it sets $2010 bit 6, the other 4bpp tile order. arqNES's 6 is
+  that board: no lines on the flash, pin 2 high, and the rest of $4020-$5FFF reading 0 as above. MAME
+  reads $412C as 0 and patches the program to set bit 6 instead.
   For console type 3 the loader reads byte 13 only as the extended type, never as VS. PPU or hardware
   (a VS. hardware type of 4 would hold Start, and boot one set past its menu).
 - VT32 and VT42xx: the PPU at $2000-$2007 alone, no mirrors (a write to $2008 would turn NMIs off),
@@ -190,6 +244,20 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 - $4106 bit 1 maps all four name tables to the page in bit 0 for reads only; writes still go to
   vertical (bit 0 clear) or horizontal mirroring.
 
+## RAM on the bus
+
+- One VT03 board has 8 KB of RAM on the bus at 20 MB, where its game points a pattern bank to write
+  tiles through $2007. MAME maps it there from what the game does; the real decode isn't known.
+  arqNES marks it with 8 KB of CHR RAM in the header and maps those pages to it.
+
+## Flash wiring
+
+- Some boards wire the flash's address or data lines to the chip in another order (an 8-bit flash's
+  data bits permuted, a 16-bit one's bytes swapped, pairs or rings of address lines exchanged). MAME
+  rearranges those dumps as it loads them. arqNES keeps each board's wiring as the flash pin each
+  moved CPU address line reaches and the flash bit each CPU data line reads, and builds the image in
+  the CPU's order; each wiring gives the same bytes as MAME's load.
+
 ## Power-on and controls
 
 - The chip's SDK sample reads RAM it never wrote and expects it zero, as MAME starts it.
@@ -208,6 +276,12 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 
 - $410D-$410F extra I/O beyond the motion sensors: the pinball's nudge, two sets' extra buttons and
   DIP switches. One set's pad wired in another bit order. The RS232 port.
-- VT369: the name tables of two bytes a tile; sets on banked or serial flash.
-- Sets MAME rearranges as it loads, or maps with RAM in the graphics space, and one whose TV part
-  reads its handheld through $4017 in a way MAME doesn't know either.
+- VT369: sets on banked or serial flash. Whatever the EEPROM board drives with $4153 writes (sound,
+  MAME guesses).
+- Sets that need a chip's contents nobody has dumped: an 8-pin chip a menu calls into (MAME's stand-in
+  doesn't fit it), an I2C chip at $70 whose 60 bytes the menu copies to RAM and runs, the program a
+  sound board's MCU sends at boot through a port handshake. One dump has a stuck address line (each
+  even byte repeats the odd one).
+- A set with 64 KB of RAM on the bus, an HD44780 text LCD on $410E-$410F and a touch pad read as a
+  serial ADC through $410F and $4016, and one whose TV part reads its handheld through $4017 in a way
+  MAME doesn't know either.

@@ -22,11 +22,59 @@ struct ArcadeSet {
 	uint16_t first, count;
 };
 
+// A set's controls and opcode swap, and its board's flash wiring (flashWirings, 0 straight)
 struct ArcadeVariant {
 	const char* name;
 	int controls;
-	uint8_t opcodeSwap;
+	uint8_t opcodeSwap, flashWiring;
 };
+
+// How a board wires its flash: the flash address pin each moved CPU address line reaches, and the
+// flash data bit each CPU data line reaches (an 8-bit flash's bits as two bytes of a word)
+static const struct {
+	uint8_t address[10][2];
+	uint8_t data[16];
+} flashWirings[] = {
+	{ { { 0 } }, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
+	{ { { 0 } }, { 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4 } },
+	{ { { 0 } }, { 0, 9, 10, 3, 4, 5, 6, 7, 8, 1, 2, 11, 12, 13, 14, 15 } },
+	{ { { 12, 13 }, { 13, 12 }, { 14, 15 }, { 15, 14 } }, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
+	{ { { 12, 13 }, { 13, 12 }, { 14, 15 }, { 15, 14 }, { 19, 22 }, { 22, 19 }, { 9, 10 }, { 10, 9 }, { 3, 4 }, { 4, 3 } },
+		{ 0, 1, 10, 11, 4, 12, 13, 7, 8, 9, 2, 3, 5, 6, 14, 15 } },
+	{ { { 12, 13 }, { 13, 12 }, { 14, 15 }, { 15, 14 }, { 10, 11 }, { 11, 10 }, { 2, 3 }, { 3, 2 } },
+		{ 0, 8, 9, 11, 12, 5, 6, 14, 1, 2, 10, 3, 4, 13, 7, 15 } },
+	{ { { 0 } }, { 9, 8, 10, 11, 12, 13, 14, 15, 1, 0, 2, 3, 4, 5, 6, 7 } },
+	{ { { 0 } }, { 4, 6, 5, 7, 0, 2, 1, 3, 12, 14, 13, 15, 8, 10, 9, 11 } },
+	{ { { 7, 14 }, { 14, 7 }, { 9, 13 }, { 13, 8 }, { 8, 9 }, { 10, 12 }, { 12, 10 } },
+		{ 0, 2, 1, 3, 5, 4, 6, 7, 8, 10, 9, 11, 13, 12, 14, 15 } },
+	{ { { 0 } }, { 0, 1, 10, 3, 4, 5, 6, 7, 8, 9, 2, 11, 12, 13, 14, 15 } },
+	{ { { 0 } }, { 0, 10, 9, 3, 4, 5, 6, 7, 8, 2, 1, 11, 12, 13, 14, 15 } },
+	{ { { 6, 8 }, { 8, 6 }, { 1, 7 }, { 7, 1 }, { 3, 5 }, { 5, 3 } }, { 3, 9, 2, 0, 4, 5, 6, 7, 8, 1, 10, 11, 12, 13, 14, 15 } },
+};
+
+static void wireFlash(int wiring, uint8_t* to, const uint8_t* from, uint32_t size) {
+	uint16_t low[256] = { 0 }, high[256] = { 0 };
+	for (int v = 0; v < 256; v++) {
+		for (int bit = 0; bit < 16; bit++) {
+			int source = flashWirings[wiring].data[bit];
+			uint16_t* table = source < 8 ? low : high;
+			table[v] |= (uint16_t) (((v >> (source & 7)) & 1) << bit);
+		}
+	}
+	uint32_t moved = 0;
+	for (int i = 0; i < 10 && flashWirings[wiring].address[i][0]; i++) {
+		moved |= 1u << flashWirings[wiring].address[i][0];
+	}
+	for (uint32_t b = 0; b + 1 < size; b += 2) {
+		uint32_t at = b & ~moved;
+		for (int i = 0; i < 10 && flashWirings[wiring].address[i][0]; i++) {
+			at |= (b >> flashWirings[wiring].address[i][1] & 1) << flashWirings[wiring].address[i][0];
+		}
+		uint16_t word = (uint16_t) (low[from[b]] | high[from[b + 1]]);
+		to[at] = (uint8_t) word;
+		to[at + 1] = (uint8_t) (word >> 8);
+	}
+}
 
 #include "arcade-sets.inc"
 #include "vt-sets.inc"
@@ -50,6 +98,15 @@ static const struct ArcadeChip* findChip(const struct ArcadeChip* chips, int cou
 	return NULL;
 }
 
+static bool findPiece(const struct ArcadeSet* set, const struct ArcadePiece* pieces, uint32_t crc) {
+	for (int i = 0; i < set->count; i++) {
+		if (pieces[set->first + i].crc == crc) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // How many of a set's pieces these chips have
 static int found(const struct ArcadeSet* set, const struct ArcadePiece* pieces, const struct ArcadeChip* chips, int count) {
 	int n = 0;
@@ -59,8 +116,30 @@ static int found(const struct ArcadeSet* set, const struct ArcadePiece* pieces, 
 	return n;
 }
 
+// A piece neither the set's files nor its parent's have, from another set's files that list it: one
+// chip dumped once, as a VT369's internal ROM, kept in each set that has it
+static const struct ArcadeChip* otherSetChip(uint32_t crc, const struct ArcadeSet* own,
+	const struct ArcadeChip* (*setChips)(const char* set, int* count)) {
+	for (size_t t = 0; setChips && t < sizeof(tables) / sizeof(tables[0]); t++) {
+		for (size_t i = 0; i < tables[t].count; i++) {
+			const struct ArcadeSet* s = &tables[t].sets[i];
+			if (s == own || (own->parent && !strcmp(s->name, own->parent)) ||
+				!findPiece(s, tables[t].pieces, crc)) {
+				continue;
+			}
+			int n = 0;
+			const struct ArcadeChip* chips = setChips(s->name, &n);
+			const struct ArcadeChip* chip = findChip(chips, n, crc);
+			if (chip) {
+				return chip;
+			}
+		}
+	}
+	return NULL;
+}
+
 uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name,
-	const struct ArcadeChip* (*parentChips)(const char* set, int* count), size_t* imageSize, struct ArcadeSetup* setup) {
+	const struct ArcadeChip* (*setChips)(const char* set, int* count), size_t* imageSize, struct ArcadeSetup* setup) {
 	// The set by its name, else the one most of whose chips are here
 	const struct ArcadeSet* set = NULL;
 	const struct ArcadePiece* pieces = NULL;
@@ -90,31 +169,34 @@ uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name
 	}
 	const struct ArcadeChip* parent = NULL;
 	int parentCount = 0;
-	if (found(set, pieces, chips, count) < set->count && set->parent && parentChips) {
-		parent = parentChips(set->parent, &parentCount);
+	if (found(set, pieces, chips, count) < set->count && set->parent && setChips) {
+		parent = setChips(set->parent, &parentCount);
+	}
+	const struct ArcadeVariant* variant = NULL;
+	for (size_t i = 0; pieces == vtPieces && i < sizeof(vtVariants) / sizeof(vtVariants[0]); i++) {
+		variant = strcmp(set->name, vtVariants[i].name) ? variant : &vtVariants[i];
 	}
 	uint8_t* image = calloc(1, 16 + set->size);
 	for (int i = 0; image && i < set->count; i++) {
 		const struct ArcadePiece* p = &pieces[set->first + i];
 		const struct ArcadeChip* chip = findChip(chips, count, p->crc);
 		chip = chip ? chip : findChip(parent, parentCount, p->crc);
+		chip = chip ? chip : otherSetChip(p->crc, set, setChips);
 		if (!chip || p->from + p->size > chip->size) {
 			free(image);
 			return NULL;
 		}
-		memcpy(image + 16 + p->to, chip->data + p->from, p->size);
+		if (variant && variant->flashWiring && p->crc == pieces[set->first].crc) {
+			wireFlash(variant->flashWiring, image + 16 + p->to, chip->data + p->from, p->size);
+		} else {
+			memcpy(image + 16 + p->to, chip->data + p->from, p->size);
+		}
 	}
 	if (image) {
 		memcpy(image, set->header, 16);
 		*imageSize = 16 + set->size;
-		setup->controls = pieces == vtPieces ? ARCADE_BUILT_IN_PADS : ARCADE_PADS;
-		setup->opcodeSwap = OPCODE_SWAP_NONE;
-		for (size_t i = 0; i < sizeof(vtVariants) / sizeof(vtVariants[0]); i++) {
-			if (!strcmp(set->name, vtVariants[i].name)) {
-				setup->controls = vtVariants[i].controls;
-				setup->opcodeSwap = vtVariants[i].opcodeSwap;
-			}
-		}
+		setup->controls = variant ? variant->controls : pieces == vtPieces ? ARCADE_BUILT_IN_PADS : ARCADE_PADS;
+		setup->opcodeSwap = variant ? variant->opcodeSwap : OPCODE_SWAP_NONE;
 	}
 	return image;
 }

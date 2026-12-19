@@ -26,7 +26,8 @@ enum { IRQ_FRAME = 1, IRQ_DMC = 2, IRQ_MAPPER = 4, IRQ_FDS = 8, IRQ_DUAL = 16 };
 struct NES;
 
 // Opcode bits a scrambled one-chip NES swaps as it fetches them, or a VT32's key it XORs them with
-enum { OPCODE_SWAP_NONE, OPCODE_SWAP_5_6, OPCODE_SWAP_1_4, OPCODE_SWAP_XOR, OPCODE_SWAP_OFF = 0x80 };
+enum { OPCODE_SWAP_NONE, OPCODE_SWAP_5_6, OPCODE_SWAP_1_4, OPCODE_SWAP_XOR, OPCODE_SWAP_4_5, OPCODE_SWAP_6_7_1_2,
+	OPCODE_SWAP_4_5_1_2, OPCODE_SWAP_6_7, OPCODE_SWAP_OFF = 0x80 };
 
 struct Cpu {
 	uint16_t pc;
@@ -455,6 +456,8 @@ struct NES {
 	// reads its internal ROM at $1000-$1FFF, a copy kept 4 KB further on; a VT32 has 8 KB of RAM, its
 	// $1000-$1FFF there too
 	bool ram4k, internalRom, ram8k;
+	// A board's frame signal on the NMI line at each vertical blank, whatever $2000 bit 7 says
+	bool frameNmi;
 	// A VT32's opcode key, and the one the next jump or BRK takes on
 	uint8_t opcodeKey, nextKey;
 	// $0000-$3FFF on the PPU bus in 1 KB pages

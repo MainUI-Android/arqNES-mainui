@@ -29,7 +29,7 @@ struct OneBus {
 	uint8_t r41x[256];
 	uint8_t dmaLow;
 	struct VtSound sound;
-	// The LCD window $2040-$2049 chose, an index into lcdModes plus one (0 for the whole picture)
+	// Whether the LCD as $2040-$2049 set it up at the last $2049 write shows a window of the picture
 	uint8_t lcd;
 	// A VT32's: $411D (bits 0-1 its MMC1, UNROM or CNROM mode, bit 2 CHR RAM), $4242 (bit 0 CHR RAM too),
 	// $4132 and $4134, its MMC1's shift register, control and program bank, and whether $411E has the
@@ -39,13 +39,38 @@ struct OneBus {
 	bool chrSwap;
 	// The flash's top address bits a VT32's or VT42xx's $412C lines drive, in KB
 	uint16_t outer;
+	// The header's $412C wiring and whether the chip is a VT32, kept at reset and load for the fetches
+	uint8_t wiring;
+	bool isVt32;
+	// A VT369's lines on the flash's top address bits (vt369Bank())
+	uint8_t bank;
+	// A chip on a VT369's ports (vt369Protection()): the bits clocked in, how many, the answer being
+	// shifted out (or the serial ROM's next bit), and its lines
+	uint8_t protection;
+	struct {
+		uint32_t command;
+		uint8_t bits, answer, late;
+		bool answering, out, clock, select;
+	} chip;
+	// An ILI9335 LCD controller on the GPIO pins (vt369Lcd()): the register index written, and which byte
+	// of a register's two the next read gives
+	uint16_t lcdIndex;
+	bool lcdLow;
+	// A 24C04 serial EEPROM's lines (vt369Eeprom()): its mode, the byte coming in, bits counted, the
+	// address and its lines
+	struct {
+		uint16_t address;
+		uint8_t mode, next, data, count;
+		bool scl, sda, out;
+	} ee;
 };
 
 #define OB STATE(OneBus)
+_Static_assert(sizeof(struct OneBus) <= sizeof(((struct NES*) 0)->boardState), "OneBus fits the board state");
 
 // A VT369's extended palette ($3C00-$3FFF in the new modes) and OAM's second 256 bytes, in work RAM
-// after its internal ROM
-enum { EXT_PALETTE = 0x4000, EXT_OAM = 0x4400 };
+// after its internal ROM; a board's 24C04 EEPROM after the sound CPU's RAM
+enum { EXT_PALETTE = 0x4000, EXT_OAM = 0x4400, EEPROM = 0x7000 };
 
 // The scrambled chips by NES 2.0 submapper (1 Waixing VT03, 2 Power Joy, 3 Zechess/Hummer, 4 Sports,
 // 5 Waixing VT02): the bank of $2012-$2017 each of those addresses reaches, the one each of MMC3's
@@ -76,9 +101,197 @@ static bool vt32(const struct NES* nes) {
 }
 
 // A VT32's or VT42xx's $412C, by our use of NES 2.0 byte 13's high nibble: 1 none of its lines on the
-// flash, 2 bit 0 on A25, 3 bit 2 on A24, 4 bit 1 on A24, 5 bits 0 and 1 on A25 and A24; 0 no $412C
+// flash, 2 bit 0 on A25, 3 bit 2 on A24, 4 bit 1 on A24, 5 bits 0 and 1 on A25 and A24, 6 none on the
+// flash and its pin 2 an input tied high; 0 no $412C
 static int lines(const struct NES* nes) {
-	return vt09(nes) ? nes->cart.header[13] >> 4 : 0;
+	return vt09(nes) && !vt369(nes) ? nes->cart.header[13] >> 4 : 0;
+}
+
+// What a VT369's board wires to its ports, by the same nibble: the flash past what the chip's own addresses
+// reach, 1 $4152's bit 0 on A25, 2 $411E's, 3 $41E6's bits 0-1 on A25-A26, 4 port $4139's bit 1 on A24;
+// or a protection chip, 5 on $4152 (bit 0 clock, bit 1 data out) and $4153 (bit 1 in), 6 on $414A (bit 5
+// clock, bit 4 data) and $414B (bit 4); or a serial ROM, 7 on $4152 (bit 3 clock, bit 4 select, low, bit
+// 5 data out) and $4153 (bit 5 in), 8 on port $4139 (bit 1 clock, inverted, bit 2 select, bit 3 data)
+static int vt369Bank(const struct NES* nes) {
+	int board = vt369(nes) ? nes->cart.header[13] >> 4 : 0;
+	return board <= 4 ? board : 0;
+}
+
+static int vt369Protection(const struct NES* nes) {
+	int board = vt369(nes) ? nes->cart.header[13] >> 4 : 0;
+	return board >= 5 && board <= 8 ? board - 4 : board == 9 ? 3 : board == 10 ? 2 : 0;
+}
+
+// 10: the protection chip as 6, and a 24C04 EEPROM on $4152 (bit 2 SCL, bit 3 SDA) and $4153 (bit 3)
+static bool vt369Eeprom(const struct NES* nes) {
+	return vt369(nes) && nes->cart.header[13] >> 4 == 10;
+}
+
+enum { EE_IDLE, EE_DEVICE, EE_ADDRESS, EE_WRITE, EE_READ, EE_ACK, EE_ACK_IN };
+
+// The 24C04's lines: after a start, the device byte ($A0, bit 1 the address's bit 8, bit 0 read), the
+// address and bytes to write (16 to a page), or bytes read from the address on, each acknowledged
+static void eepromPins(struct NES* nes, bool scl, bool sda) {
+	struct OneBus* s = OB;
+	uint8_t* rom = nes->cart.wram + EEPROM;
+	if (s->ee.scl && scl && s->ee.sda != sda) {
+		// A start (data falling with the clock high) or a stop (rising)
+		s->ee.mode = sda ? EE_IDLE : EE_DEVICE;
+		s->ee.count = 0;
+		s->ee.data = 0;
+		s->ee.out = true;
+	} else if (!s->ee.scl && scl) {
+		switch (s->ee.mode) {
+		case EE_DEVICE: case EE_ADDRESS: case EE_WRITE:
+			s->ee.data = (uint8_t) (s->ee.data << 1 | sda);
+			if (++s->ee.count < 8) {
+				break;
+			}
+			if (s->ee.mode == EE_DEVICE && (s->ee.data & 0xFC) != 0xA0) {
+				s->ee.mode = EE_IDLE;
+				break;
+			}
+			if (s->ee.mode == EE_DEVICE) {
+				s->ee.address = (uint16_t) ((s->ee.address & 0xFF) | (s->ee.data & 2) << 7);
+				s->ee.next = s->ee.data & 1 ? EE_READ : EE_ADDRESS;
+			} else if (s->ee.mode == EE_ADDRESS) {
+				s->ee.address = (uint16_t) ((s->ee.address & 0x100) | s->ee.data);
+				s->ee.next = EE_WRITE;
+			} else {
+				rom[s->ee.address] = s->ee.data;
+				s->ee.address = (uint16_t) ((s->ee.address & 0x1F0) | ((s->ee.address + 1) & 0xF));
+				s->ee.next = EE_WRITE;
+			}
+			s->ee.mode = EE_ACK;
+			break;
+		case EE_READ:
+			if (++s->ee.count == 8) {
+				s->ee.address = (s->ee.address + 1) & 0x1FF;
+				s->ee.mode = EE_ACK_IN;
+			}
+			break;
+		case EE_ACK:
+			s->ee.mode = s->ee.next;
+			s->ee.count = 0;
+			s->ee.data = 0;
+			break;
+		case EE_ACK_IN:
+			s->ee.mode = sda ? EE_IDLE : EE_READ;
+			s->ee.count = 0;
+			break;
+		}
+	} else if (s->ee.scl && !scl) {
+		// What it drives on the data line next: an acknowledge, or the byte's next bit
+		s->ee.out = s->ee.mode == EE_ACK ? false :
+			s->ee.mode == EE_READ ? rom[s->ee.address] >> (7 - s->ee.count) & 1 : true;
+	}
+	s->ee.scl = scl;
+	s->ee.sda = sda;
+}
+
+// 9: the serial ROM as 7, and an ILI9335 LCD controller's 8080 bus on the GPIO pins: $414F bits 0-4 and
+// $41E7 bits 2-4 the data, $4147 bit 6 chip select and bit 5 write (both low), $414B bit 1 register
+// select (low for the index), $41EB bit 4 read (low)
+static bool vt369Lcd(const struct NES* nes) {
+	return vt369(nes) && nes->cart.header[13] >> 4 == 9;
+}
+
+// The controller's pins at a write to one: a byte on a rising write strobe, the index's low byte after its
+// high one; a rising read strobe moves on to a register's low byte
+static void lcdPins(struct OneBus* s, uint16_t address, uint8_t old) {
+	uint8_t now = s->r41x[address & 0xFF];
+	bool selected = !(s->r41x[0x47] & 0x40);
+	if ((address == 0x4147 && (old ^ now) & 0x40) || (address == 0x414B && (old ^ now) & 0x02)) {
+		s->lcdLow = false;
+	}
+	if (address == 0x4147 && selected && !(old & 0x20) && (now & 0x20) && !(s->r41x[0x4B] & 0x02)) {
+		s->lcdIndex = (uint16_t) (s->lcdIndex << 8 | (s->r41x[0x4F] & 0x1F) | (s->r41x[0xE7] & 0x1C) << 3);
+	}
+	if (address == 0x41EB && selected && !(old & 0x10) && (now & 0x10)) {
+		s->lcdLow = !s->lcdLow;
+	}
+}
+
+// What the controller drives on the data lines while selected and read: register 0 is its driver code,
+// $9335; it reads 0 from the others; the lines are high otherwise
+static uint8_t lcdData(const struct OneBus* s) {
+	if ((s->r41x[0x47] & 0x40) || (s->r41x[0xEB] & 0x10)) {
+		return 0xFF;
+	}
+	return s->lcdIndex ? 0 : s->lcdLow ? 0x35 : 0x93;
+}
+
+// The LCD board's chip answers command $10 with a byte for the parameter that follows. Only the answers
+// to the four parameters its menu sends are known (MAME's, observed); the chip's function isn't
+static uint8_t lateAnswer(uint8_t parameter) {
+	return parameter == 0x02 ? 0x01 : parameter == 0x6D ? 0x1E : parameter == 0xB2 ? 0x02 : 0x00;
+}
+
+// The serial ROM's lines: selected, it takes an 8-bit command, and after $20 or $30 shifts out its 256
+// bytes from the first, most significant bit first, a bit a rising clock
+static void serialRomPins(struct NES* nes, bool deselect, bool clock, bool data) {
+	struct OneBus* s = OB;
+	if (deselect != s->chip.select) {
+		s->chip.answering = false;
+		s->chip.late = 0;
+		s->chip.command = 0;
+		s->chip.bits = deselect ? 0 : 8;
+	}
+	if (clock && !s->chip.clock && !deselect) {
+		if (s->chip.late == 2) {
+			s->chip.out = s->chip.answer >> 7;
+			s->chip.answer = (uint8_t) (s->chip.answer << 1);
+			s->chip.late = --s->chip.bits ? 2 : 0;
+		} else if (s->chip.answering) {
+			uint32_t bit = s->chip.command++ & 0x7FF;
+			const uint8_t* rom = nes->cart.misc && nes->cart.miscSize >= 0x1100 ? nes->cart.misc + 0x1000 : NULL;
+			s->chip.out = rom && rom[bit >> 3] >> (~bit & 7) & 1;
+		} else if (s->chip.bits) {
+			s->chip.command = (s->chip.command << 1 | data) & 0xFF;
+			if (--s->chip.bits == 0 && s->chip.late == 1) {
+				s->chip.answer = lateAnswer((uint8_t) s->chip.command);
+				s->chip.late = 2;
+				s->chip.bits = 8;
+			} else if (s->chip.bits == 0) {
+				s->chip.answering = s->chip.command == 0x20 || s->chip.command == 0x30;
+				s->chip.late = s->chip.command == 0x10 && vt369Lcd(nes);
+				s->chip.bits = s->chip.late ? 8 : 0;
+				s->chip.command = 0;
+			}
+		}
+	}
+	s->chip.select = deselect;
+	s->chip.clock = clock;
+}
+
+// What a VT369 board's port reads: the chip's line where the direction register makes it an input, the
+// last value written elsewhere
+static uint8_t portRead(uint8_t in, uint8_t latch, uint8_t direction) {
+	return (uint8_t) ((in & ~direction) | (latch & direction));
+}
+
+// The protection chip's clock and data lines: it answers a command with its parameter's two's complement,
+// nibbles swapped
+static void chipPins(struct OneBus* s, bool clock, bool data) {
+	if (clock && !s->chip.clock) {
+		if (!s->chip.answering) {
+			s->chip.command = (s->chip.command << 1 | data) & 0xFFFFF;
+			if (++s->chip.bits == 20) {
+				uint8_t v = (uint8_t) (0x100 - (s->chip.command >> 2 & 0xFF));
+				s->chip.answer = (uint8_t) (v << 4 | v >> 4);
+				s->chip.answering = true;
+				s->chip.bits = 0;
+			}
+		} else {
+			s->chip.out = s->chip.answer >> 7;
+			s->chip.answer = (uint8_t) (s->chip.answer << 1);
+			if (++s->chip.bits == 9) {
+				s->chip.answering = false;
+				s->chip.bits = 0;
+			}
+		}
+	}
+	s->chip.clock = clock;
 }
 
 // A VT32 with the RAM it needs in the work RAM: 8 KB of CPU RAM and the extended palette
@@ -96,12 +309,34 @@ static int relative(const struct OneBus* s) {
 	return s->r41x[0x60] | (s->r41x[0x61] & 0x0F) << 8;
 }
 
+// The flash's top address lines a VT369's port drives (vt369Bank()), as 1 KB pages
+static uint32_t flashHigh(const struct OneBus* s) {
+	switch (s->bank) {
+	case 1:
+		return (s->r41x[0x52] & 1u) << 15;
+	case 2:
+		return (s->r41x[0x1E] & 1u) << 15;
+	case 3:
+		return (s->r41x[0xE6] & 3u) << 15;
+	case 4:
+		return (s->r41x[0x39] & s->r41x[0x38] & 2u) << 13;
+	default:
+		return 0;
+	}
+}
+
+// The pages below those lines, which the chip's own addresses wrap within: 32 MB, or 16 MB under A24
+static uint32_t flashWindow(const struct OneBus* s) {
+	return s->bank == 4 ? 0x3FFF : 0x7FFF;
+}
+
 // A 1 KB page of the flash from the SoC's own: a VT369's start ($4160-$4161) moves it on, and $412C's
 // lines replace its top bits over a window of 32 MB (one line on A25) or 16 MB
-static uint32_t flashPage(const struct NES* nes, const struct OneBus* s, uint32_t page) {
-	switch (lines(nes)) {
+static uint32_t flashPage(const struct OneBus* s, uint32_t page) {
+	switch (s->wiring) {
 	case 0: case 1:
-		return page + (uint32_t) relative(s) * 8;
+		page += (uint32_t) relative(s) * 8;
+		return s->bank ? (page & flashWindow(s)) | flashHigh(s) : page;
 	case 2:
 		return (page & 0x7FFF) | s->outer;
 	default:
@@ -120,10 +355,10 @@ static int register20(const struct NES* nes, uint16_t address) {
 }
 
 // An 8 KB program bank number through $410A and $410B's mixing, and $4100's outer bank
-static int prgBank(const struct NES* nes, const struct OneBus* s, uint8_t bank) {
+static int prgBank(const struct OneBus* s, uint8_t bank) {
 	static const uint8_t low[8] = { 0x3F, 0x1F, 0x0F, 0x07, 0x03, 0x01, 0x00, 0xFF };
 	uint8_t m = low[s->r41[0xB] & 7];
-	return (int) (flashPage(nes, s, (uint32_t) ((s->r41[0] & 0xF0) << 4 | (s->r41[0xA] & (uint8_t) ~m) | (bank & m)) * 8) / 8);
+	return (int) (flashPage(s, (uint32_t) ((s->r41[0] & 0xF0) << 4 | (s->r41[0xA] & (uint8_t) ~m) | (bank & m)) * 8) / 8);
 }
 
 // A 1 KB pattern bank for PPU address a ($0000-$1FFF), or -1 for none
@@ -145,14 +380,14 @@ static int chrBank(const struct OneBus* s, uint16_t a) {
 	return (bank & ~high[mix]) | (s->r20[0xA] & high[mix]);
 }
 
-static int chrPage(const struct NES* nes, const struct OneBus* s, uint16_t a) {
+static int chrPage(const struct OneBus* s, uint16_t a) {
 	int bank = chrBank(s, a);
-	return bank < 0 ? 0 : (int) flashPage(nes, s, (uint32_t) ((s->r41[0] & 0x0F) << 11 | (s->r20[8] >> 4 & 7) << 8 | bank));
+	return bank < 0 ? 0 : (int) flashPage(s, (uint32_t) ((s->r41[0] & 0x0F) << 11 | (s->r20[8] >> 4 & 7) << 8 | bank));
 }
 
 // A VT32's 8 KB of CHR RAM in place of the flash
 static bool chrRam(const struct NES* nes, const struct OneBus* s) {
-	return vt32(nes) && ((s->r411d & 4) || (s->r4242 & 1)) && nes->cart.vram;
+	return s->isVt32 && ((s->r411d & 4) || (s->r4242 & 1)) && nes->cart.vram;
 }
 
 // A pattern byte as a VT32 reads it from the flash with $411E at $C0
@@ -163,7 +398,7 @@ static uint8_t swapped(uint8_t b) {
 
 // A pattern byte as the VT03 fetches it: in the extended modes the bank's top bits are eva, and a
 // 16-colour tile's planes 2 and 3 (upper) follow its planes 0 and 1
-static uint8_t vtFetch(struct NES* nes, const struct OneBus* s, uint16_t a, bool upper, bool four, bool extended, int eva) {
+static inline __attribute__((always_inline)) uint8_t vtFetch(struct NES* nes, const struct OneBus* s, uint16_t a, bool upper, bool four, bool extended, int eva) {
 	if (chrRam(nes, s)) {
 		return nes->cart.vram[a & 0x1FFF];
 	}
@@ -176,7 +411,7 @@ static uint8_t vtFetch(struct NES* nes, const struct OneBus* s, uint16_t a, bool
 	if (four) {
 		at = s->r20[0] & 0x40 ? at << 1 | upper : ((at & ~0xFu) << 1) | upper << 4 | (at & 0xF);
 	}
-	uint8_t value = nes->cart.chr[(flashPage(nes, s, at >> 10) << 10 | (at & 0x3FF)) % nes->cart.chrSize];
+	uint8_t value = nes->cart.chr[(flashPage(s, at >> 10) << 10 | (at & 0x3FF)) % nes->cart.chrSize];
 	return s->chrSwap ? swapped(value) : value;
 }
 
@@ -185,6 +420,12 @@ static inline int bit(uint8_t b, int i) {
 }
 
 enum { PENS_VT03, PENS_VT369, PENS_VT32 };
+
+// The $4FFx chips that swap opcode bits 4-5, 6-7 with 1-2, or 6-7 keep the VT03's 12-bit colours
+static bool vt03Colours(const struct NES* nes) {
+	int swap = nes->cpu.opcodeSwap & ~OPCODE_SWAP_OFF;
+	return swap == OPCODE_SWAP_4_5 || swap == OPCODE_SWAP_6_7_1_2 || swap == OPCODE_SWAP_6_7;
+}
 
 // A VT32's 12-bit RGB (red in the low bits) as 15-bit RGB marked $8000
 static inline uint16_t rgb12(int c) {
@@ -200,14 +441,14 @@ static void paletteWrite(struct NES* nes, struct OneBus* s, int p, uint8_t value
 }
 
 // A VT32's 16x16 tiles of 8-bit pixels ($201C at $0A, $2E or $6E)
-static bool tiles16(const struct NES* nes, const struct OneBus* s) {
+static bool tiles16(const struct OneBus* s) {
 	uint8_t m = s->r20[0xC];
-	return vt32(nes) && (m == 0x0A || m == 0x2E || m == 0x6E);
+	return s->isVt32 && (m == 0x0A || m == 0x2E || m == 0x6E);
 }
 
 // A pen's colour: 12 bits from the palette's two halves, a VT03's (marked $1000 for the frontend) or a
 // VT32's RGB (red in the low bits, made 15-bit RGB marked $8000), a VT369's 15-bit RGB, or an NES colour
-static uint16_t vtColor(const struct NES* nes, const struct OneBus* s, int pen, int pens) {
+static inline __attribute__((always_inline)) uint16_t vtColor(const struct NES* nes, const struct OneBus* s, int pen, int pens) {
 	const struct Ppu* ppu = &nes->ppu;
 	if (s->r20[0] & 0x80) {
 		if (pens == PENS_VT369) {
@@ -235,7 +476,7 @@ static void tiles16Line(const struct NES* nes, const struct OneBus* s, uint16_t*
 		uint16_t e = (uint16_t) (row + col * 2);
 		int tile = nes->chrPages[e >> 10][e & 0x3FF] | (nes->chrPages[(e + 1) >> 10][(e + 1) & 0x3FF] & 0x0F) << 8;
 		uint32_t at = base + (uint32_t) tile * 256;
-		const uint8_t* p = &nes->cart.chr[((flashPage(nes, s, at >> 10) << 10) | (at & 0x3FF)) % nes->cart.chrSize];
+		const uint8_t* p = &nes->cart.chr[((flashPage(s, at >> 10) << 10) | (at & 0x3FF)) % nes->cart.chrSize];
 		for (int i = 0; i < 16; i++) {
 			if (x + i < 0 || x + i > 255) {
 				continue;
@@ -252,15 +493,34 @@ static void tiles16Line(const struct NES* nes, const struct OneBus* s, uint16_t*
 	}
 }
 
+// Each bit of a pattern byte as a byte of its own, the leftmost pixel lowest: eight pixels at once
+static uint64_t spread[256];
+
+static void buildSpread(void) {
+	if (spread[1]) {
+		return;
+	}
+	for (int b = 0; b < 256; b++) {
+		for (int i = 0; i < 8; i++) {
+			spread[b] |= (uint64_t) (b >> (7 - i) & 1) << (i * 8);
+		}
+	}
+}
+
+typedef uint8_t Bytes16 __attribute__((vector_size(16)));
+
 // A whole line again, from where it started: 16-colour tiles and sprites, 16-pixel-wide sprites, the
 // extended modes' banks and the 12-bit colours
 static void vtLine(struct NES* nes, const struct OneBus* s, int line) {
 	const struct Ppu* ppu = &nes->ppu;
 	uint8_t mode = s->r20[0];
 	bool bgFour = mode & 2, spFour = mode & 4, bgExt = mode & 0x10, spExt = mode & 8, wide = (mode & 5) == 5;
-	uint8_t bg[256] = { 0 }, sp[256] = { 0 }, behind[256] = { 0 };
+	// The tiles' pixels with a tile's room either side: the scroll starts a tile early, the last runs past
+	uint8_t bgLine[8 + 256 + 8] __attribute__((aligned(16))) = { 0 };
+	uint8_t* bg = bgLine + 8;
+	uint8_t sp[256] __attribute__((aligned(16))) = { 0 }, behind[256] __attribute__((aligned(16))) = { 0 };
 	uint16_t direct[256];
-	bool big = ppu->showBg && tiles16(nes, s);
+	bool big = ppu->showBg && tiles16(s);
 	if (big) {
 		tiles16Line(nes, s, direct, bg);
 	} else if (ppu->showBg) {
@@ -276,19 +536,20 @@ static void vtLine(struct NES* nes, const struct OneBus* s, int line) {
 			uint8_t p0 = vtFetch(nes, s, a, false, bgFour, bgExt, eva), p1 = vtFetch(nes, s, a + 8, false, bgFour, bgExt, eva);
 			uint8_t p2 = bgFour ? vtFetch(nes, s, a, true, true, bgExt, eva) : 0;
 			uint8_t p3 = bgFour ? vtFetch(nes, s, a + 8, true, true, bgExt, eva) : 0;
-			for (int i = 0; i < 8; i++) {
-				int x = t * 8 + i - s->lineX;
-				if (x < 0 || x > 255 || (x < 8 && !ppu->showBgLeft)) {
-					continue;
-				}
-				int pix = bit(p0, i) | bit(p1, i) << 1 | bit(p2, i) << 5 | bit(p3, i) << 6;
-				bg[x] = pix ? pix + (bgFour && bgExt ? 0 : 4 * attr) : 0;
+			uint64_t pix = spread[p0] | spread[p1] << 1 | spread[p2] << 5 | spread[p3] << 6;
+			if (!(bgFour && bgExt)) {
+				// The palette on the opaque pixels alone
+				pix += ((pix | pix >> 1 | pix >> 5 | pix >> 6) & 0x0101010101010101ull) * (uint64_t) (4 * attr);
 			}
+			memcpy(bg + t * 8 - s->lineX, &pix, 8);
 			if ((v & 0x1F) == 0x1F) {
 				v = (v & ~0x1F) ^ 0x400;
 			} else {
 				v++;
 			}
+		}
+		if (!ppu->showBgLeft) {
+			memset(bg, 0, 8);
 		}
 	}
 	if (ppu->showSprites) {
@@ -330,20 +591,57 @@ static void vtLine(struct NES* nes, const struct OneBus* s, int line) {
 		}
 	}
 	uint16_t* out = &nes->frameBuffer[line * NES_WIDTH];
-	int pens = vt369(nes) ? PENS_VT369 : vt32(nes) ? PENS_VT32 : PENS_VT03;
-	for (int x = 0; x < 256; x++) {
-		int pen = bg[x];
-		if (sp[x] && (!pen || !behind[x])) {
-			out[x] = vtColor(nes, s, sp[x], pens);
-		} else {
-			out[x] = big ? direct[x] : vtColor(nes, s, pen, pens);
+	int pens = vt369(nes) && !vt03Colours(nes) ? PENS_VT369 : vt32(nes) ? PENS_VT32 : PENS_VT03;
+	// Every pen a line can use is below 128: a tile's at most $6F, a sprite's $7F
+	uint16_t colors[128];
+	for (int pen = 0; pen < 128; pen++) {
+		colors[pen] = vtColor(nes, s, pen, pens);
+	}
+	// Sixteen pixels at a time: a sprite's pen where it's opaque and the tile's isn't, or it's in front
+	uint8_t pen[256] __attribute__((aligned(16))), spriteShown[256] __attribute__((aligned(16)));
+	for (int x = 0; x < 256; x += 16) {
+		Bytes16 b, p, h;
+		memcpy(&b, bg + x, 16);
+		memcpy(&p, sp + x, 16);
+		memcpy(&h, behind + x, 16);
+		Bytes16 shown = (Bytes16) ((p != 0) & ((b == 0) | (h == 0)));
+		Bytes16 chosen = (p & shown) | (b & ~shown);
+		memcpy(pen + x, &chosen, 16);
+		memcpy(spriteShown + x, &shown, 16);
+	}
+	if (big) {
+		for (int x = 0; x < 256; x++) {
+			out[x] = spriteShown[x] ? colors[pen[x] & 0x7F] : direct[x];
+		}
+	} else {
+		for (int x = 0; x < 256; x++) {
+			out[x] = colors[pen[x] & 0x7F];
 		}
 	}
 }
 
 // A byte of the flash as a VT369's new modes read it, from a base in 8 KB ($2020-$2023)
 static uint8_t vt369Fetch(const struct NES* nes, const struct OneBus* s, int base, uint32_t at) {
-	return nes->cart.chr[(((uint32_t) (base + relative(s)) << 13) + at) % nes->cart.chrSize];
+	uint32_t a = ((uint32_t) (base + relative(s)) << 13) + at;
+	a = s->bank ? (a & (flashWindow(s) << 10 | 0x3FF)) | flashHigh(s) << 10 : a;
+	return nes->cart.chr[a % nes->cart.chrSize];
+}
+
+// n bytes of the flash from at, as vt369Fetch reads them one by one: at once while they share a 1 KB
+// page and don't wrap the chip
+static void vt369Bytes(const struct NES* nes, const struct OneBus* s, int base, uint32_t at, uint8_t* out, int n) {
+	uint32_t a = ((uint32_t) (base + relative(s)) << 13) + at;
+	if ((a & 0x3FF) + (uint32_t) n <= 0x400) {
+		a = s->bank ? (a & (flashWindow(s) << 10 | 0x3FF)) | flashHigh(s) << 10 : a;
+		uint32_t i = a % nes->cart.chrSize;
+		if (i + (uint32_t) n <= nes->cart.chrSize) {
+			memcpy(out, &nes->cart.chr[i], (size_t) n);
+			return;
+		}
+	}
+	for (int k = 0; k < n; k++) {
+		out[k] = vt369Fetch(nes, s, base, at + (uint32_t) k);
+	}
 }
 
 // An extended palette entry: 15-bit RGB, blue in the low bits
@@ -366,36 +664,53 @@ static void vt369Line(struct NES* nes, const struct OneBus* s, int line) {
 	for (int x = 0; x < 256; x++) {
 		out[x] = vt369Color(palette, 0);
 	}
+	// Names of two bytes a tile, 64 bytes a row in one 2 KB table (the vertical table 30 rows on), no
+	// attributes, the pattern table bit 256 tiles further, 4096 tiles in all
+	bool wideNames = c == 0x12 && d == 0x09 && e == 0x0F && (s->r202x[0] & 0x10) && s->r202x[2] == 0x08;
 	if (ppu->showBg) {
 		uint16_t v = s->lineV;
 		int fineY = v >> 12 & 7;
+		// The tiles' pixels with a tile's room either side, as in vtLine()
+		uint8_t tilesLine[8 + 256 + 8] = { 0 };
+		uint8_t* tiles = tilesLine + 8;
 		for (int t = 0; t < 33; t++) {
-			uint16_t nt = 0x2000 | (v & 0xFFF);
-			uint8_t tile = nes->chrPages[nt >> 10][nt & 0x3FF];
-			uint16_t ad = 0x23C0 | (v & 0x0C00) | (v >> 4 & 0x38) | (v >> 2 & 7);
-			int attr = nes->chrPages[ad >> 10][ad & 0x3FF] >> ((v >> 4 & 4) | (v & 2)) & 3;
-			uint8_t pix[8];
-			for (int i = 0; i < 8; i++) {
-				if (high) {
-					pix[i] = vt369Fetch(nes, s, bgBase, (uint32_t) attr << 16 | tile << 8 | fineY << 5 | i * 2);
-				} else if (eight) {
-					pix[i] = vt369Fetch(nes, s, bgBase, (uint32_t) attr << 14 | tile << 6 | fineY << 3 | i);
-				} else {
-					pix[i] = vt369Fetch(nes, s, bgBase, (uint32_t) attr << 13 | tile << 5 | fineY << 2 | i >> 1) >> (i & 1) * 4 & 15;
+			uint32_t tile;
+			int attr = 0;
+			if (wideNames) {
+				uint16_t nt = (uint16_t) (0x2000 | (((v >> 5 & 0x1F) + (v & 0x800 ? 30 : 0)) & 0x1F) << 6 | (v & 0x1F) << 1);
+				tile = nes->chrPages[nt >> 10][nt & 0x3FF] | nes->chrPages[nt >> 10][(nt + 1) & 0x3FF] << 8;
+				tile = (tile + (ppu->bgTable ? 0x100 : 0)) & 0xFFF;
+			} else {
+				uint16_t nt = 0x2000 | (v & 0xFFF);
+				tile = nes->chrPages[nt >> 10][nt & 0x3FF];
+				uint16_t ad = 0x23C0 | (v & 0x0C00) | (v >> 4 & 0x38) | (v >> 2 & 7);
+				attr = nes->chrPages[ad >> 10][ad & 0x3FF] >> ((v >> 4 & 4) | (v & 2)) & 3;
+			}
+			uint8_t pix[8], b[16];
+			if (high) {
+				vt369Bytes(nes, s, bgBase, (uint32_t) attr << 16 | tile << 8 | fineY << 5, b, 16);
+				for (int i = 0; i < 8; i++) {
+					pix[i] = b[i * 2];
+				}
+			} else if (eight) {
+				vt369Bytes(nes, s, bgBase, (uint32_t) attr << 14 | tile << 6 | fineY << 3, pix, 8);
+			} else {
+				vt369Bytes(nes, s, bgBase, (uint32_t) attr << 13 | tile << 5 | fineY << 2, b, 4);
+				for (int i = 0; i < 8; i++) {
+					pix[i] = b[i >> 1] >> (i & 1) * 4 & 15;
 				}
 			}
-			for (int i = 0; i < 8; i++) {
-				int x = t * 8 + i - s->lineX;
-				if (x < 0 || x > 255 || (x < 8 && !ppu->showBgLeft) || !pix[i]) {
-					continue;
-				}
-				out[x] = vt369Color(palette, pix[i]);
-				taken[x] = 2;
-			}
+			memcpy(tiles + t * 8 - s->lineX, pix, 8);
 			if ((v & 0x1F) == 0x1F) {
-				v = (v & ~0x1F) ^ 0x400;
+				v = (v & ~0x1F) ^ (wideNames ? 0 : 0x400);
 			} else {
 				v++;
+			}
+		}
+		for (int x = ppu->showBgLeft ? 0 : 8; x < 256; x++) {
+			if (tiles[x]) {
+				out[x] = vt369Color(palette, tiles[x]);
+				taken[x] = 2;
 			}
 		}
 	}
@@ -416,8 +731,11 @@ static void vt369Line(struct NES* nes, const struct OneBus* s, int line) {
 				continue;
 			}
 			uint32_t at = (uint32_t) (o[1] | o[2] << 8) * (bytes ? 4 : 2) * height * width + row * (bytes ? 4 : 2) * width;
-			for (int px = 0; px < width && o[7] + px < 256; px++) {
-				int pix = bytes ? vt369Fetch(nes, s, spBase, at + px * 2) : vt369Fetch(nes, s, spBase, at + px) & 15;
+			int shown = width < 256 - o[7] ? width : 256 - o[7];
+			uint8_t row8[64];
+			vt369Bytes(nes, s, spBase, at, row8, bytes ? shown * 2 : shown);
+			for (int px = 0; px < shown; px++) {
+				int pix = bytes ? row8[px * 2] : row8[px] & 15;
 				if (pix) {
 					out[o[7] + px] = vt369Color(palette, bytes ? pix : (pix | o[6] << 4) & 0xFF);
 				}
@@ -461,9 +779,7 @@ static void vt369Line(struct NES* nes, const struct OneBus* s, int line) {
 		}
 		uint32_t at = narrow ? tile * 32 + row * 4 : (four ? tile * 128 : tile * 64) + row * 8;
 		uint8_t b[8];
-		for (int k = 0; k < 8; k++) {
-			b[k] = vt369Fetch(nes, s, spBase, at + k);
-		}
+		vt369Bytes(nes, s, spBase, at, b, 8);
 		for (int px = 0; px < width; px++) {
 			int xx = x + px, pix = four ? b[px >> 1] >> (px & 1) * 4 & 15 : b[px];
 			if (xx < 0 || xx > 255 || !pix || (taken[xx] & (behind ? 3 : 1))) {
@@ -481,7 +797,7 @@ static void mmc1Prg(struct NES* nes, const struct OneBus* s) {
 	int c = s->mmc1Control, p = s->mmc1Prg;
 	for (int i = 0; i < 4; i++) {
 		int bank = !(c & 8) ? (p & 0x0E) << 1 | i : c & 4 ? (i < 2 ? p << 1 | i : 0xFC | i) : (i < 2 ? i : p << 1 | (i & 1));
-		prg8(nes, (uint16_t) (0x8000 + i * 0x2000), prgBank(nes, s, (uint8_t) bank));
+		prg8(nes, (uint16_t) (0x8000 + i * 0x2000), prgBank(s, (uint8_t) bank));
 	}
 }
 
@@ -491,15 +807,15 @@ static void onebusSync(struct NES* nes) {
 	if (vt32(nes) && (s->r411d & 3) == 1) {
 		mmc1Prg(nes, s);
 	} else {
-		prg8(nes, 0x8000, prgBank(nes, s, two || !swap ? (swap ? s->r41[9] : s->r41[7]) : 0xFE));
-		prg8(nes, 0xA000, prgBank(nes, s, s->r41[8]));
-		prg8(nes, 0xC000, prgBank(nes, s, two || swap ? (swap ? s->r41[7] : s->r41[9]) : 0xFE));
-		prg8(nes, 0xE000, prgBank(nes, s, 0xFF));
+		prg8(nes, 0x8000, prgBank(s, two || !swap ? (swap ? s->r41[9] : s->r41[7]) : 0xFE));
+		prg8(nes, 0xA000, prgBank(s, s->r41[8]));
+		prg8(nes, 0xC000, prgBank(s, two || swap ? (swap ? s->r41[7] : s->r41[9]) : 0xFE));
+		prg8(nes, 0xE000, prgBank(s, 0xFF));
 	}
 	// A VT369's $411C bit 6 puts a program bank at $6000, chosen by $4112
 	if (vt369(nes)) {
 		if (s->r41x[0x1C] & 0x40) {
-			prg8(nes, 0x6000, prgBank(nes, s, s->r41x[0x12]));
+			prg8(nes, 0x6000, prgBank(s, s->r41x[0x12]));
 		} else {
 			wram8(nes);
 		}
@@ -507,8 +823,14 @@ static void onebusSync(struct NES* nes) {
 	if (chrRam(nes, s)) {
 		nesMapVram(nes, 0, 0x2000, 0);
 	} else {
+		// A VT03 board's 8 KB of RAM on the bus at 20 MB (CHR RAM in the header)
 		for (int i = 0; i < 8; i++) {
-			chr1(nes, (uint16_t) (i << 10), chrPage(nes, s, (uint16_t) (i << 10)));
+			int page = chrPage(s, (uint16_t) (i << 10));
+			if (!vt09(nes) && nes->cart.vram && (page & 0x7FF8) == 0x5000) {
+				nesMapVram(nes, (uint16_t) (i << 10), 0x400, page & 7);
+			} else {
+				chr1(nes, (uint16_t) (i << 10), page);
+			}
 		}
 	}
 	if (s->r41[6] & 2) {
@@ -552,25 +874,79 @@ static void timerWrite(struct NES* nes, int reg, uint8_t value) {
 	}
 }
 
+// $411C on the chips with $4FFx registers that swap other opcode bits: $05 switches the swap off, and
+// $07 or $87 (bits 4-5) or $C5 (bits 6-7 and 1-2) on again; it doesn't set the fast mode or $6000 bank
+static void vt4ffxSwap(struct NES* nes, int swap, uint8_t value) {
+	bool on = swap == OPCODE_SWAP_6_7_1_2 ? value == 0xC5 : swap != OPCODE_SWAP_6_7 && (value == 0x07 || value == 0x87);
+	if (value == 0x05 || on) {
+		nes->cpu.opcodeSwap = (uint8_t) (swap | (on ? 0 : OPCODE_SWAP_OFF));
+	}
+}
+
+// $4201: 512 bytes from the page on into both halves of the OAM, which is how high resolution sprites load
+static void vt369SpriteDma(struct NES* nes, uint8_t page) {
+	nesPpuSync(nes);
+	for (int i = 0; i < 512; i++) {
+		nes->cpu.addressBus = (uint16_t) ((page << 8) + i);
+		uint8_t value = busRead(nes, nes->cpu.addressBus);
+		if (i < 256) {
+			nes->ppu.oam[i] = value;
+		} else {
+			nes->cart.wram[EXT_OAM | (i & 0xFF)] = value;
+		}
+	}
+}
+
 // A VT369's registers past the VT03's
 static void vt369Write(struct NES* nes, uint16_t address, uint8_t value) {
 	struct OneBus* s = OB;
 	if (address == 0x4024) {
 		s->dmaLow = value;
+	} else if (address == 0x4201) {
+		vt369SpriteDma(nes, value);
 	} else if (address >= 0x4800 && address <= 0x4FFF) {
 		nesBoardSync(nes);
 		vtSoundWake(&s->sound);
 		nes->cart.wram[0x2800 | (address & 0x7FF)] = value;
 	} else if (address >= 0x410C && address <= 0x41FF) {
-		if (address == 0x4162) {
+		if (address == 0x4162 || (address == 0x4152 && s->bank == 1) || (address == 0x411E && s->bank == 2) ||
+			(address == 0x41E6 && s->bank == 3) || ((address == 0x4138 || address == 0x4139) && s->bank == 4)) {
 			nesBoardSync(nes);
+		}
+		if (address == 0x4162) {
 			vtSoundControl(&s->sound, nes, value);
+		}
+		int swap = nes->cpu.opcodeSwap & ~OPCODE_SWAP_OFF;
+		if (address == 0x411C && swap >= OPCODE_SWAP_4_5) {
+			vt4ffxSwap(nes, swap, value);
+			return;
 		}
 		if (address == 0x411C) {
 			nesSetCpuFast(nes, value & 0x80);
 		}
+		uint8_t old = s->r41x[address & 0xFF];
 		s->r41x[address & 0xFF] = value;
-		int alu = address >= 0x4130 && address <= 0x4137 ? address - 0x4130 : address >= 0x4138 && address <= 0x413D ? address - 0x4138 : -1;
+		if (vt369Lcd(nes) && (address == 0x4147 || address == 0x414B || address == 0x41EB)) {
+			lcdPins(s, address, old);
+		}
+		if (address == 0x4152 && vt369Eeprom(nes)) {
+			eepromPins(nes, value & 4, value & 8);
+		}
+		if (address == 0x4152 && s->protection == 1) {
+			chipPins(s, value & 1, value & 2);
+		} else if (address == 0x414A && s->protection == 2) {
+			uint8_t out = value & s->r41x[0x48];
+			chipPins(s, out & 0x20, out & 0x10);
+		} else if (address == 0x4152 && s->protection == 3) {
+			serialRomPins(nes, value & 0x10, value & 0x08, value & 0x20);
+		} else if (address == 0x4139 && s->protection == 4) {
+			uint8_t out = value & s->r41x[0x38];
+			serialRomPins(nes, out & 0x04, !(out & 0x02), out & 0x08);
+		}
+		// $4138-$4139 are a port on the boards that use them, not the multiplier's mirror
+		bool port = s->bank == 4 || s->protection == 4;
+		int alu = address >= 0x4130 && address <= 0x4137 ? address - 0x4130 :
+			address >= 0x4138 && address <= 0x413D && !(port && address <= 0x4139) ? address - 0x4138 : -1;
 		if (alu >= 0) {
 			uint8_t* a = s->alu;
 			a[alu] = value;
@@ -590,10 +966,11 @@ static void vt369Write(struct NES* nes, uint16_t address, uint8_t value) {
 			}
 		}
 		// $4169 switches a scrambling chip's opcode swap off (1) and on (0)
-		if (address == 0x4169 && (nes->cpu.opcodeSwap & ~OPCODE_SWAP_OFF) && value <= 1) {
+		if (address == 0x4169 && (swap == OPCODE_SWAP_5_6 || swap == OPCODE_SWAP_1_4) && value <= 1) {
 			nes->cpu.opcodeSwap = (uint8_t) ((nes->cpu.opcodeSwap & ~OPCODE_SWAP_OFF) | (value ? OPCODE_SWAP_OFF : 0));
 		}
-		if (address == 0x4112 || address == 0x411C || address == 0x4160 || address == 0x4161) {
+		if (address == 0x4112 || address == 0x411C || address == 0x4160 || address == 0x4161 || address == 0x4152 ||
+			address == 0x411E || address == 0x41E6 || address == 0x4138 || address == 0x4139) {
 			onebusSync(nes);
 		}
 	}
@@ -825,7 +1202,7 @@ static bool vt32Port(struct NES* nes, uint16_t address) {
 // $2010-$201F, mirrored every $20; a VT369's take all of $2008-$3FFF, not mirrored
 // A VT32 or VT42xx has the PPU at $2000-$2007 alone, with no mirrors past it
 static bool unmirrored(const struct NES* nes, uint16_t address) {
-	return lines(nes) && (address & 0x1FF8) != 0 && (address & 0x1FF0) != 0x0010;
+	return OB->wiring && (address & 0x1FF8) != 0 && (address & 0x1FF0) != 0x0010;
 }
 
 static bool onebusOwnsRegister(struct NES* nes, uint16_t address) {
@@ -841,25 +1218,10 @@ static uint8_t* vt369Nametable(struct NES* nes, uint16_t address) {
 	return &nes->chrPages[v >> 10][v & 0x3FF];
 }
 
-// The LCD windows MAME knows, by all ten of $2040-$2049; other values show the whole picture
-static const struct {
-	uint8_t width, height, regs[10];
-} lcdModes[] = {
-	{ 160, 128, { 0xA0, 0xFF, 0x00, 0x40, 0xFF, 0x04, 0x00, 0xA8, 0x04, 0x0F } },
-	{ 200, 200, { 0xDC, 0xFF, 0x00, 0x58, 0xFF, 0x04, 0x10, 0xA8, 0x04, 0x00 } },
-	{ 128, 160, { 0x80, 0x80, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xAA, 0x08, 0x00 } },
-	{ 128, 160, { 0x80, 0xFF, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xA6, 0x04, 0x00 } },
-	{ 128, 160, { 0x80, 0x3F, 0x00, 0x50, 0xFF, 0x69, 0x00, 0x54, 0x08, 0x00 } },
-	{ 128, 160, { 0x80, 0xFE, 0x00, 0x50, 0xFF, 0x04, 0x00, 0xA8, 0x04, 0x00 } },
-};
-
-static uint8_t lcdMode(const uint8_t* regs) {
-	for (unsigned i = 0; i < sizeof(lcdModes) / sizeof(lcdModes[0]); i++) {
-		if (!memcmp(regs, lcdModes[i].regs, 10)) {
-			return (uint8_t) (i + 1);
-		}
-	}
-	return 0;
+// The LCD panel $2040-$2049 set up: $2040 its width and $2043 half its height. It shows the picture's
+// top-left at one pixel a pixel unless $2042 or $2044 has it drop pixels to fit the whole picture.
+static bool lcdWindow(const uint8_t* r) {
+	return r[0] && r[3] && r[3] < 120 && !r[2] && r[4] == 0xFF;
 }
 
 // $2010-$201F, which the PPU doesn't see, and a VT369's other registers
@@ -883,10 +1245,11 @@ static void onebusRegisterWrite(struct NES* nes, uint16_t address, uint8_t value
 		} else if (address >= 0x2040 && address <= 0x2049) {
 			s->r204x[address - 0x2040] = value;
 			if (address == 0x2049) {
-				s->lcd = lcdMode(s->r204x);
+				s->lcd = lcdWindow(s->r204x);
 			}
 		} else if (address == 0x2050) {
 			s->r2050 = value;
+			nes->frameNmi = nes->frameNmi && (value & 1);
 		} else if (address >= 0x3000) {
 			nametableWrite(nes, 0x2000 | (address & 0xFFF), value);
 		}
@@ -965,30 +1328,50 @@ static bool onebusDma(struct NES* nes, uint8_t page) {
 }
 
 // A VT369's registers past the VT03's, as MAME has them: the multiplier and divider, the sound RAM,
-// latches read back, ports with nothing on them, $415C (a menu waits for its top bits), $418A
-// (random), the serial port ready
+// latches read back, the ports ($4148 and $4150 their directions), $415C (a menu waits for its top
+// bits), $418A (random), the serial port ready
 static uint8_t vt369Read(struct NES* nes, uint16_t address) {
 	struct OneBus* s = OB;
 	if (address >= 0x4800 && address <= 0x4FFF) {
 		nesBoardSync(nes);
 		return nes->cart.wram[0x2800 | (address & 0x7FF)];
 	}
+	if (vt369Lcd(nes) && address == 0x414F) {
+		return portRead((uint8_t) (lcdData(s) | 0xE0), s->r41x[0x4F], s->r41x[0x4C]);
+	}
+	if ((address == 0x4138 || address == 0x4139) && (s->bank == 4 || s->protection == 4)) {
+		uint8_t in = s->protection == 4 ? (s->chip.out ? 0x08 : 0) : 0xFF;
+		return address == 0x4138 ? s->r41x[0x38] : portRead(in, s->r41x[0x39], s->r41x[0x38]);
+	}
 	if (address >= 0x4130 && address <= 0x413D) {
 		int alu = address <= 0x4137 ? address - 0x4130 : address - 0x4138;
 		return alu < 6 ? s->alu[alu] : 0;
 	}
 	switch (address) {
-	case 0x411F: case 0x4144: case 0x4145: case 0x4146: case 0x4147: case 0x414C: case 0x414D: case 0x414E:
-	case 0x414F: case 0x4155: case 0x4156: case 0x4157: case 0x415A: case 0x415B:
+	case 0x411F: case 0x4144: case 0x4145: case 0x4146: case 0x4147: case 0x4148: case 0x414C: case 0x414D:
+	case 0x414E: case 0x414F: case 0x4150: case 0x4155: case 0x4156: case 0x4157: case 0x415A: case 0x415B:
 		return s->r41x[address & 0xFF];
-	case 0x414A: case 0x414B: case 0x4152: case 0x4153:
-		return 0xFF;
+	case 0x414A: case 0x414B: case 0x4152: case 0x4153: {
+		// The ports: what the chip on them drives, else high
+		uint8_t in = 0xFF;
+		if (vt369Eeprom(nes) && address == 0x4153) {
+			in = s->ee.out ? 0xFF : 0xF7;
+		} else if ((s->protection == 1 || s->protection == 3) && address == 0x4153) {
+			in = s->chip.out ? (s->protection == 1 ? 0x02 : 0x20) : 0;
+		} else if (s->protection == 2 && address == 0x414B) {
+			in = s->chip.out ? 0x10 : 0;
+		}
+		return portRead(in, s->r41x[address & 0xFF], s->r41x[address < 0x4150 ? 0x48 : 0x50]);
+	}
 	case 0x415C:
 		return 0xF0;
 	case 0x418A:
 		return inputNoise(nes);
 	case 0x4199:
 		return 0x02;
+	}
+	if (vt369Lcd(nes) && address == 0x41E7) {
+		return portRead((uint8_t) (lcdData(s) >> 3 | 0xE3), s->r41x[0xE7], s->r41x[0xE4]);
 	}
 	if (address >= 0x41E4 && address <= 0x41EB) {
 		return s->r41x[address & 0xFF];
@@ -1015,6 +1398,9 @@ static uint8_t onebusRead(struct NES* nes, uint16_t address) {
 		}
 		if (vt32(nes) && address == 0x4134) {
 			return OB->r4134;
+		}
+		if (address == 0x412C && lines(nes) == 6) {
+			return 0x04;
 		}
 		return vt32(nes) && address == 0x414A ? inputNoise(nes) : 0;
 	}
@@ -1080,13 +1466,17 @@ static int onebusIrqQuietDots(struct NES* nes) {
 static void onebusScanline(struct NES* nes, int line) {
 	struct OneBus* s = OB;
 	bool shown = nes->ppu.showBg || nes->ppu.showSprites;
+	// The LCD's frame signal, at the end of each whole frame it has sent
+	if (line == 0) {
+		nes->frameNmi = vt369Lcd(nes) && (s->r2050 & 1);
+	}
 	if (s->running && line >= 1 && line <= 0xE0 && --s->timer < 0 && s->irqOn && shown) {
 		nesSetIrq(nes, IRQ_MAPPER, true);
 	}
 	if (line > 0 && s->lineAt == line - 1) {
 		if (extended(nes, s)) {
 			vt369Line(nes, s, line - 1);
-		} else if ((s->r20[0] & 0x9E) || tiles16(nes, s)) {
+		} else if ((s->r20[0] & 0x9E) || tiles16(s)) {
 			vtLine(nes, s, line - 1);
 		}
 	}
@@ -1102,6 +1492,7 @@ static void onebusScanline(struct NES* nes, int line) {
 
 static void onebusReset(struct NES* nes, bool hard) {
 	struct OneBus* s = OB;
+	buildSpread();
 	// The chip's own SDK sample reads RAM it never wrote, expecting it zero (as MAME starts it)
 	if (hard) {
 		memset(nes->ram, 0, sizeof(nes->ram));
@@ -1116,6 +1507,20 @@ static void onebusReset(struct NES* nes, bool hard) {
 		}
 	}
 	memset(s, 0, sizeof(*s));
+	s->wiring = (uint8_t) lines(nes);
+	s->isVt32 = vt32(nes);
+	s->bank = (uint8_t) vt369Bank(nes);
+	s->protection = (uint8_t) vt369Protection(nes);
+	nes->frameNmi = false;
+	if (vt369Eeprom(nes)) {
+		s->ee.out = true;
+	}
+	if (hard && vt369Eeprom(nes)) {
+		// The EEPROM is the save, blank until the game writes it
+		nes->cart.battery = true;
+		nes->cart.batterySize = 0;
+		memset(nes->cart.wram + EEPROM, 0xFF, 512);
+	}
 	nes->ram4k = vt09(nes) && nes->cart.wramSize >= 0x3000;
 	nes->internalRom = vt369(nes) && nes->cart.wramSize >= 0x5000;
 	nes->ram8k = vt32Ram(nes);
@@ -1149,17 +1554,30 @@ static bool onebusLoaded(struct NES* nes, const uint8_t* extra) {
 	static const struct StateBool bools[] = { STATE_BOOL(struct OneBus, running), STATE_BOOL(struct OneBus, irqOn),
 		STATE_BOOL(struct OneBus, sound.running), STATE_BOOL(struct OneBus, sound.irq), STATE_BOOL(struct OneBus, sound.jammed),
 		STATE_BOOL(struct OneBus, sound.idle), STATE_BOOL(struct OneBus, sound.marked), STATE_BOOL(struct OneBus, sound.wrote),
-		STATE_BOOL(struct OneBus, chrSwap) };
+		STATE_BOOL(struct OneBus, chrSwap), STATE_BOOL(struct OneBus, chip.answering), STATE_BOOL(struct OneBus, chip.out),
+		STATE_BOOL(struct OneBus, chip.clock), STATE_BOOL(struct OneBus, chip.select),
+		STATE_BOOL(struct OneBus, lcdLow), STATE_BOOL(struct OneBus, ee.scl), STATE_BOOL(struct OneBus, ee.sda),
+		STATE_BOOL(struct OneBus, ee.out) };
 	stateBools(OB, bools, sizeof(bools) / sizeof(bools[0]));
 	struct VtSound* c = &OB->sound;
 	c->turn = c->turn < 2 ? 2 : c->turn > 0x1000 ? 0x1000 : c->turn;
 	c->since = c->since < 0 ? 0 : c->since > 0x1000 ? 0x1000 : c->since;
 	c->ahead = c->ahead < 0 ? 0 : c->ahead > 0x1000 << 16 ? 0x1000 << 16 : c->ahead;
 	c->timer = c->timer < 0 ? 0 : c->timer > 21477272 ? 21477272 : c->timer;
-	if (OB->lcd > sizeof(lcdModes) / sizeof(lcdModes[0])) {
-		OB->lcd = 0;
-	}
+	OB->lcd = OB->lcd && lcdWindow(OB->r204x);
 	OB->outer &= 0xC000;
+	OB->wiring = (uint8_t) lines(nes);
+	OB->isVt32 = vt32(nes);
+	OB->bank = (uint8_t) vt369Bank(nes);
+	OB->protection = (uint8_t) vt369Protection(nes);
+	nes->frameNmi = vt369Lcd(nes) && (OB->r2050 & 1) && !nes->ppu.vblank;
+	OB->chip.command &= 0xFFFFF;
+	OB->chip.late = OB->chip.late <= 2 ? OB->chip.late : 0;
+	OB->ee.address &= 0x1FF;
+	OB->ee.mode = OB->ee.mode <= EE_ACK_IN ? OB->ee.mode : EE_IDLE;
+	OB->ee.next = OB->ee.next <= EE_ACK_IN ? OB->ee.next : EE_IDLE;
+	OB->ee.count = OB->ee.count <= 8 ? OB->ee.count : 0;
+	OB->chip.bits = OB->chip.bits <= 20 ? OB->chip.bits : 0;
 	OB->chrSwap = OB->chrSwap && vt32(nes);
 	nes->ppuReadHook = OB->chrSwap;
 	nes->ram8k = vt32Ram(nes);
@@ -1179,15 +1597,25 @@ const struct Board boardOneBus = {
 	.stateSize = sizeof(struct OneBus),
 };
 
+static uint8_t* vt369BatteryRam(struct NES* nes, size_t* size) {
+	if (!vt369Eeprom(nes)) {
+		return NULL;
+	}
+	*size = 512;
+	return nes->cart.wram + EEPROM;
+}
+
 static void vt369Screen(struct NES* nes, int* width, int* height) {
 	const struct OneBus* s = OB;
-	*width = s->lcd ? lcdModes[s->lcd - 1].width : 0;
-	*height = s->lcd ? lcdModes[s->lcd - 1].height : 0;
+	*width = s->lcd ? s->r204x[0] : 0;
+	*height = s->lcd ? s->r204x[3] * 2 : 0;
 }
 
 static void vt369Cycles(struct NES* nes, int cycles) {
 	struct OneBus* s = OB;
-	vtSoundRun(&s->sound, nes, cycles, (uint32_t) relative(s) << 13);
+	struct VtFlash flash = { (uint32_t) relative(s) << 13, s->bank ? flashWindow(s) << 10 | 0x3FF : UINT32_MAX,
+		flashHigh(s) << 10 };
+	vtSoundRun(&s->sound, nes, cycles, flash);
 }
 
 static int vt369Quiet(struct NES* nes) {
@@ -1206,5 +1634,5 @@ const struct Board boardVt369 = {
 	.registerWrite = onebusRegisterWrite, .registerRead = onebusRegisterRead, .ownsRegister = onebusOwnsRegister,
 	.scanline = onebusScanline, .irqQuietDots = onebusIrqQuietDots, .scanlineBlank = true, .spriteDma = onebusDma,
 	.cpuCycles = vt369Cycles, .cpuQuiet = vt369Quiet, .audioSum = vt369AudioSum, .screen = vt369Screen,
-	.stateSize = sizeof(struct OneBus),
+	.batteryRam = vt369BatteryRam, .stateSize = sizeof(struct OneBus),
 };
