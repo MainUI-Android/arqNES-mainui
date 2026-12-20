@@ -66,6 +66,7 @@ taken from either.
   the low byte is an NES colour.
 - Extended banks: the pattern bank is shifted up 3 bits and the low 3 come from the attribute (and
   $4106 bit 0 or $2018 bit 3) for the background, OAM attribute bits 2-4 for sprites.
+- OAM keeps attribute bits 2-4, which a 2C02 doesn't store, through $2004 and the OAM DMA.
 - arqNES draws a line again once the PPU has finished it, from the scroll and registers at its start;
   the PPU's own pass still makes the fetches and sprite 0 hits.
 - 12-bit colours to RGB from NewRisingSun's measurements of the chip (as in MAME's VT03 palette).
@@ -106,7 +107,11 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   shrink those to the panel by dropping pixels; how $2041, $2042 and $2044 pick the pixels isn't
   known (in two sets' 160x128 shrink, $2041 + $2042 = $60, the 96 columns dropped). $2045-$2049
   aren't known either. arqNES shows the window when the panel has fewer than 240 lines, $2042 = 0
-  and $2044 = $FF, as $2049 is written, with square pixels; the whole picture otherwise.
+  and $2044 = $FF, as $2049 is written, with square pixels; otherwise on a panel it shrinks the whole
+  picture to the panel's size, dropping rows and columns evenly (an option shows it whole).
+- A 128x160 window holds a menu drawn a quarter turn round (the text runs up the screen) in every
+  set that sets one up; on those handhelds the games use the same panel as 160x128, so the panel is
+  landscape and arqNES turns the window back to 160x128.
 - $4130-$4137 (again at $4138): writing $4135 multiplies $4130-1 by $4134-5 into $4130-3; writing
   $4137 divides $4130-3 by $4136-7, quotient to $4130-3, remainder to $4134-5.
 - $411C bit 6: program bank $4112 at $6000 instead of RAM. Bit 7: the CPU at 3x and the new DMA
@@ -249,6 +254,9 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 - One VT03 board has 8 KB of RAM on the bus at 20 MB, where its game points a pattern bank to write
   tiles through $2007. MAME maps it there from what the game does; the real decode isn't known.
   arqNES marks it with 8 KB of CHR RAM in the header and maps those pages to it.
+- Another has 64 KB at 1 MB, for program and pattern banks alike (MAME's map). arqNES marks it with
+  128 KB of work RAM in the header, the RAM its second half; with $410B bit 3 set the CPU's
+  $8000-$FFFF writes reach it instead of the MMC3 registers.
 
 ## Flash wiring
 
@@ -271,17 +279,42 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   mahjong panel has 10 rows, the first selected by $4016 bit 0 and the next by bit 1 falling, each
   row's first four keys on $4017 bits 1-4 with bit 1 low and its last four with it high.
   The changing bits come from a hash of the CPU cycle count, so a state replays them.
+- $410E-$410F read 16 extra input pins, 0 where MAME wires nothing. The pinball's nudge on pin 15;
+  one casino set's buttons 3, 5 and 4 on pins 12, 14 and 15, low when pressed, its other pins high;
+  one family's X button on pin 0 (low when pressed) and switches on pins 1-7, off but for the
+  difficulty slider on pins 5-6 (3 easy, 2 normal, 1 and 0 hard), which the Cart Jumper sets.
+  arqNES gives them X, Y and L, which then aren't turbo buttons.
+- One set's pad reports Up and Down where an NES pad's A and B report, and A and B where Up and Down
+  do.
+- One TV unit reads its handheld's keypad as a Family BASIC keyboard ($4016 bit 0 resets to row 0,
+  bit 1 picks the column, $4017 bits 1-4 low for keys down, 10 rows). Its games test 10 matrix
+  positions: up 56, down 30, left 24, right 27, OK 62, pause 0, and actions 29, 53, 61 and 69 (row * 8
+  + column, Family BASIC order). 29 and 69 do the same in every game, as do 53 and 61: two action
+  buttons, each at two keys. arqNES puts OK on A, pause on Start and the actions on B and Y. A keyboard
+  works too.
+- $410D sets each extra port (four bits of $410E-$410F) as input or output (bit 0) and enabled
+  (bit 1); an output port reads back what was written.
+- One party game has a drawing pad and a 16-character text LCD:
+  - The pad is a resistive panel on an ADC0832. $410F bits 0-3 drive the panel (0111 to check for a
+    touch, which reads under $32 on channel 0; 0110 X on channel 0; 1001 Y on channel 1); bit 5 is
+    the ADC's chip select (low), bit 4 its clock and bit 6 its data in. Its data out is on the
+    built-in pad's Up line, read as $4016's fifth bit, and the pen's tip switch is on Down.
+  - The LCD is an HD44780 with its data on $410E and $4016's bit 0 on RS, bit 1 on R/W and bit 2 on
+    E; its 16 characters are two halves of 8 at $00 and $40. A falling E latches $410E only if R/W
+    was low while E was high: the game changes RS as E falls and leaves E high after its busy polls.
+  - The game draws readings of 0-255 at x 4-241 and y 41-187 on screen. arqNES takes the pen from a
+    touch or the mouse (its button is the tip), scaled to that area so the pen lands under the
+    pointer, and shows the LCD at the picture's foot while R is held.
+- $4114-$4115 and $411A-$411B are an RS-232 port, which MAME names but doesn't run and no set needs.
+- MAME's VT DMC fetches read 0, so its DMC is silent; arqNES fetches the bytes, and sets that play
+  sampled music or voices sound where MAME's don't.
 
 ## Not yet
 
-- $410D-$410F extra I/O beyond the motion sensors: the pinball's nudge, two sets' extra buttons and
-  DIP switches. One set's pad wired in another bit order. The RS232 port.
+- What that family's other switches change.
 - VT369: sets on banked or serial flash. Whatever the EEPROM board drives with $4153 writes (sound,
   MAME guesses).
 - Sets that need a chip's contents nobody has dumped: an 8-pin chip a menu calls into (MAME's stand-in
   doesn't fit it), an I2C chip at $70 whose 60 bytes the menu copies to RAM and runs, the program a
   sound board's MCU sends at boot through a port handshake. One dump has a stuck address line (each
   even byte repeats the odd one).
-- A set with 64 KB of RAM on the bus, an HD44780 text LCD on $410E-$410F and a touch pad read as a
-  serial ADC through $410F and $4016, and one whose TV part reads its handheld through $4017 in a way
-  MAME doesn't know either.

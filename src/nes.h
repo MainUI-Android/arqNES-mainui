@@ -264,6 +264,8 @@ struct Board {
 	// With ppuReadHook set and watchPpuBus not: the board reads the PPU's fetches through ppuRead, and
 	// while rendering is off is shown the bus (v, as the CPU moves it) as a watching board is
 	bool busShownBlank;
+	// OAM keeps sprite attribute bits 2-4, which a 2C02 doesn't store (the VT chips' extra pattern bank bits)
+	bool oamAttributeBits;
 	// Reads of the PPU's pattern and name tables, for boards that change data as it's fetched
 	uint8_t (*ppuRead)(struct NES*, uint16_t address);
 	void (*cpuCycle)(struct NES*);
@@ -282,9 +284,9 @@ struct Board {
 	void (*scanline)(struct NES*, int line);
 	// scanline on lines 0-240 with rendering off too
 	bool scanlineBlank;
-	// The part of the picture a handheld's LCD shows, from the top left (width 0 for all of it); NULL
-	// for none
-	void (*screen)(struct NES*, int* width, int* height);
+	// A handheld's LCD: its size and whether it shows the whole picture shrunk to it, or else the part
+	// that size from the top left (width 0 for no LCD); NULL for none
+	void (*screen)(struct NES*, int* width, int* height, bool* whole);
 	// The board's own sound, mixed with the APU's
 	int (*audio)(struct NES*);
 	// The same, voice by voice (ids[i] an enum Voice, levels[i] its share, summing to audio()); the
@@ -307,6 +309,11 @@ struct Board {
 	const void* data;
 	// Writes to $4016, for boards wired to the controller port's OUT pins (the VS. System's)
 	void (*out)(struct NES*, uint8_t value);
+	// A pad's buttons with the lines the board pulls low among them, for boards wired to a built-in pad's
+	// inputs; NULL for none
+	uint8_t (*padLines)(struct NES*, int port, uint8_t pad);
+	// A text LCD's line, for boards with one; NULL for none
+	const char* (*text)(struct NES*);
 };
 
 struct Cart {
@@ -358,7 +365,8 @@ enum { DEVICE_PAD, DEVICE_ZAPPER, DEVICE_PADDLE, DEVICE_POWER_PAD, DEVICE_NONE }
 // The VT sets' own controls come in as expansions: wireless sensors, pinball, a mahjong panel, motion
 // sensors on the chip's extra inputs
 enum { EXPANSION_NONE, EXPANSION_HORI, EXPANSION_PADDLE, EXPANSION_MAT, EXPANSION_KEYBOARD, EXPANSION_VT_SENSOR,
-	EXPANSION_VT_PINBALL, EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION };
+	EXPANSION_VT_PINBALL, EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION, EXPANSION_VT_BUTTONS, EXPANSION_VT_SWITCHES,
+	EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING };
 
 // What the frontend plugged in and holds: players 3 and 4 (pads), the Zapper's aim (-1 off the
 // screen), the paddle's button, the Power Pad's 12 buttons
@@ -479,6 +487,8 @@ struct NES {
 	// whether the game has looked at them
 	int jumper;
 	bool hasJumper;
+	// Buttons beyond a pad's eight, for the plug-and-play sets that have them: bit 0 X, 1 Y, 2 L
+	uint8_t extraButtons;
 
 	// Options that leave the hardware behind. Overclocking adds overclockLines lines each frame, in
 	// vblank or after the picture (overclockPostRender): the PPU repeats an idle line that many times
@@ -618,6 +628,8 @@ static inline uint8_t* nesRam(struct NES* nes, uint16_t address) {
 }
 // Bits MAME leaves to chance on the VT sets' controls, from the cycle count so a state replays them
 uint8_t inputNoise(struct NES*);
+// The VT chips' extra input pins: 0-7 at $410E (port 0), 8-15 at $410F
+uint8_t inputExtraPins(struct NES*, int port);
 uint8_t vsProtectionRead(struct NES*, uint16_t address);
 void inputWrite(struct NES*, uint8_t value);
 

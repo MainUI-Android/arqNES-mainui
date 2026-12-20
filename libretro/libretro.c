@@ -424,6 +424,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_nes_crop_vertical", "Crop Top and Bottom", NULL,
 		"Pixels hidden at the top and bottom, as a TV's overscan hid them.",
 		NULL, "video", { { "0", NULL }, { "4", NULL }, { "8", NULL }, { "12", NULL }, { "16", NULL }, { NULL, NULL } }, "8" },
+	{ "arq_nes_lcd_shrink", "Shrink to Handheld Screen", NULL,
+		"A plug-and-play handheld shows a picture drawn for a TV shrunk to its small screen, dropping rows "
+		"and columns. Off shows the whole picture.",
+		NULL, "video", { { "On", NULL }, { "Off", NULL }, { NULL, NULL } }, "On" },
 	{ "arq_nes_crop_horizontal", "Crop Sides", NULL,
 		"Pixels hidden at the left and right edges.",
 		NULL, "video", { { "0", NULL }, { "4", NULL }, { "8", NULL }, { "12", NULL }, { "16", NULL }, { NULL, NULL } }, "0" },
@@ -617,6 +621,7 @@ static void swapDisk(void);
 static int aspect, cropVertical, cropHorizontal, filter, scanlines = 256;
 // A handheld's LCD window, from the top left, in place of the crop (width 0 for none)
 static int lcdWidth, lcdHeight;
+static bool lcdShrink;
 
 enum { SCREENS_BOTH, SCREENS_MAIN, SCREENS_SECOND };
 static int screens;
@@ -683,6 +688,7 @@ static void readVideoOptions(void) {
 	aspect = optionChoice(environ_cb, "arq_nes_aspect", aspectChoices, 3, ASPECT_TV);
 	cropVertical = optionChoice(environ_cb, "arq_nes_crop_vertical", cropChoices, 5, 8);
 	cropHorizontal = optionChoice(environ_cb, "arq_nes_crop_horizontal", cropChoices, 5, 0);
+	lcdShrink = optionChoice(environ_cb, "arq_nes_lcd_shrink", onOffChoices, 2, 1);
 	filter = nes.cart.vs || nes.cart.playchoice ? COMPOSITE_OFF : optionChoice(environ_cb, "arq_nes_filter", filterChoices, 3, COMPOSITE_OFF);
 	scanlines = optionChoice(environ_cb, "arq_nes_scanlines", scanlineChoices, 4, 256);
 	screens = optionChoice(environ_cb, "arq_nes_vs_screens", screenChoices, 3, SCREENS_BOTH);
@@ -693,12 +699,17 @@ static void readVideoOptions(void) {
 		(optionIs(environ_cb, "arq_nes_layer_sprites_behind", "Hidden") ? LAYER_SPRITES_BEHIND : 0);
 }
 
-// The part of the picture shown: the crop's, or the LCD window
+// The part of the picture shown: the crop's, or the LCD window. A window taller than wide is a
+// landscape panel the handheld fills a quarter turn round, so it's shown turned back.
+static bool lcdTurned(void) {
+	return lcdHeight > lcdWidth && !filter;
+}
+
 static void shownArea(int* left, int* top, int* width, int* height) {
 	*left = lcdWidth ? 0 : cropHorizontal;
 	*top = lcdWidth ? 0 : cropVertical;
-	*width = lcdWidth ? lcdWidth : NES_WIDTH - 2 * cropHorizontal;
-	*height = lcdWidth ? lcdHeight : NES_HEIGHT - 2 * cropVertical;
+	*width = lcdWidth ? (lcdTurned() ? lcdHeight : lcdWidth) : NES_WIDTH - 2 * cropHorizontal;
+	*height = lcdWidth ? (lcdTurned() ? lcdWidth : lcdHeight) : NES_HEIGHT - 2 * cropVertical;
 }
 
 static void geometry(struct retro_game_geometry* g) {
@@ -1003,7 +1014,7 @@ unsigned retro_api_version(void) {
 
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
-	info->library_version = "1.7.1";
+	info->library_version = "1.8";
 	info->need_fullpath = false;
 #ifdef ARQ_NES_ARCADE
 	// The arcade build takes archives unopened, so MAME's sets (and their parents') open here
@@ -1086,6 +1097,7 @@ static bool showOptions(void) {
 		{ "arq_nes_cart_code_4", !loaded || (parLoaded && *parTop && !parIsGenie) },
 		{ "arq_nes_cart_code_5", !loaded || (parLoaded && *parTop && !parIsGenie) },
 		{ "arq_nes_jumper", !loaded || nes.hasJumper || nes.cart.jumper >= 0 },
+		{ "arq_nes_lcd_shrink", !loaded || nes.board->screen },
 		{ "arq_nes_palette", !optionIs(environ_cb, "arq_nes_filter", "Composite") && !optionIs(environ_cb, "arq_nes_filter", "S-Video") },
 		{ "arq_nes_scanlines", optionIs(environ_cb, "arq_nes_filter", "Composite") || optionIs(environ_cb, "arq_nes_filter", "S-Video") },
 		{ "arq_nes_volume_cart", !loaded || cartSound() },
@@ -1279,6 +1291,8 @@ static void readInputOptions(void) {
 	expansion = optionChoice(environ_cb, "arq_nes_expansion", expansionChoices, 5, AUTO);
 }
 
+static bool extraButtons;
+
 static uint8_t readPad(unsigned port) {
 	// NES bits: A, B, Select, Start, Up, Down, Left, Right
 	static const unsigned ids[8] = {
@@ -1291,8 +1305,9 @@ static uint8_t readPad(unsigned port) {
 			pad |= 1 << i;
 		}
 	}
-	// Turbo A and B: held for the first half of each period, up to 15 frames
-	if (turboPeriod && turboFrame % (unsigned) turboPeriod < (unsigned) (turboPeriod / 2 < 15 ? turboPeriod / 2 : 15)) {
+	// Turbo A and B: held for the first half of each period, up to 15 frames (X and Y are a set's own
+	// buttons on the sets with more)
+	if (turboPeriod && !extraButtons && turboFrame % (unsigned) turboPeriod < (unsigned) (turboPeriod / 2 < 15 ? turboPeriod / 2 : 15)) {
 		if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X)) {
 			pad |= 0x01;
 		}
@@ -1530,12 +1545,26 @@ static void readDevices(void) {
 	in->padsEndLow = arcadeSetup.controls != ARCADE_PADS;
 	if (arcadeSetup.controls > ARCADE_BUILT_IN_PADS) {
 		static const uint8_t controls[] = { EXPANSION_NONE, EXPANSION_NONE, EXPANSION_VT_SENSOR, EXPANSION_VT_PINBALL,
-			EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION };
+			EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION, EXPANSION_VT_BUTTONS, EXPANSION_VT_SWITCHES, EXPANSION_NONE,
+			EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING };
 		in->expansion = controls[arcadeSetup.controls];
+	}
+	extraButtons = arcadeSetup.controls == ARCADE_PINBALL || arcadeSetup.controls == ARCADE_BUTTONS
+		|| arcadeSetup.controls == ARCADE_SWITCHES || arcadeSetup.controls == ARCADE_KEYPAD;
+	nes.extraButtons = 0;
+	if (extraButtons) {
+		static const unsigned ids[3] = { RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_L };
+		for (int i = 0; i < 3; i++) {
+			nes.extraButtons |= (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, ids[i]) != 0) << i;
+		}
 	}
 	for (unsigned port = 0; port < 2; port++) {
 		nes.pads[port] = in->device[port] == DEVICE_PAD ? readPad(port) : 0;
 		in->pads[port] = fourPlayers ? readPad(port + 2) : 0;
+	}
+	if (arcadeSetup.controls == ARCADE_UP_DOWN_FIRST) {
+		uint8_t pad = nes.pads[0];
+		nes.pads[0] = (uint8_t) ((pad & 0xCC) | (pad >> 4 & 3) | (pad & 3) << 4);
 	}
 	// The pinball and mahjong panel are read whole, in place of the controllers' reports
 	if (arcadeSetup.controls == ARCADE_PINBALL || arcadeSetup.controls == ARCADE_MAHJONG) {
@@ -1626,6 +1655,18 @@ static void readDevices(void) {
 	if (in->expansion == EXPANSION_MAT) {
 		in->powerPad = readMat(0);
 	}
+	// A drawing pad's pen: a touch, or the mouse with its button
+	if (in->expansion == EXPANSION_VT_DRAWING) {
+		bool touch = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+		int x = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X)
+			: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
+		int y = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y)
+			: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
+		int width = NES_WIDTH - 2 * cropHorizontal, height = NES_HEIGHT - 2 * cropVertical;
+		in->zapperTrigger = touch || input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER);
+		in->zapperX = (int16_t) (cropHorizontal + (x + 0x7FFF) * width / 0xFFFF);
+		in->zapperY = (int16_t) (cropVertical + (y + 0x7FFF) * height / 0xFFFF);
+	}
 }
 
 // NSF files: the tune's names and which song plays, picked with the pad
@@ -1650,7 +1691,7 @@ static int textWidth(const char* text) {
 }
 
 // A line centered at y; characters outside ASCII show as ?
-static void drawText(int y, const char* text, uint16_t color) {
+static void drawText(int y, const char* text, uint16_t color, int scale) {
 	int x = (NES_WIDTH - textWidth(text)) / 2;
 	x = x < 4 ? 4 : x;
 	for (; *text; text++) {
@@ -1660,7 +1701,9 @@ static void drawText(int y, const char* text, uint16_t color) {
 			for (int bit = 0; bit < font[c].width; bit++) {
 				int px = x + bit;
 				if ((font[c].rows[row] >> bit) & 1 && px < NES_WIDTH - 4) {
-					video[(y + row) * NES_WIDTH + px] = color;
+					for (int s = 0; s < scale; s++) {
+						video[((y + row) * NES_WIDTH + px) * scale + s] = color;
+					}
 				}
 			}
 		}
@@ -1691,15 +1734,15 @@ static void runNsf(void) {
 	songFrames++;
 	memset(video, 0, NES_WIDTH * NES_HEIGHT * sizeof(video[0]));
 	char line[64];
-	drawText(40, info.title, 0xFFFF);
-	drawText(60, info.artist, 0xC618);
-	drawText(76, info.copyright, 0xC618);
+	drawText(40, info.title, 0xFFFF, 1);
+	drawText(60, info.artist, 0xC618, 1);
+	drawText(76, info.copyright, 0xC618, 1);
 	snprintf(line, sizeof(line), "Song %d of %d", info.song + 1, info.songs);
-	drawText(112, line, 0xFFFF);
+	drawText(112, line, 0xFFFF, 1);
 	unsigned seconds = songFrames / (nes.region == REGION_NTSC ? 60 : 50);
 	snprintf(line, sizeof(line), "%u:%02u", seconds / 60, seconds % 60);
-	drawText(128, line, 0xC618);
-	drawText(184, "Left / Right: song    A: from the start", 0x8410);
+	drawText(128, line, 0xC618, 1);
+	drawText(184, "Left / Right: song    A: from the start", 0x8410, 1);
 	video_cb(video, NES_WIDTH, NES_HEIGHT, NES_WIDTH * sizeof(uint16_t));
 	if (nes.audioCount) {
 		audio_batch_cb(nes.audioOut, nes.audioCount / 2);
@@ -1765,15 +1808,24 @@ static void swipeBarcode(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
 }
 
-// The board's LCD window, the picture's shape following it when it changes
+// The board's LCD, the picture's shape following it when it changes: a window on the picture, or the
+// whole picture shrunk to it (lcdWhole) unless the filter or Shrink to Handheld Screen is off
+static bool lcdWhole;
+
 static void checkLcd(void) {
 	int width = 0, height = 0;
+	bool whole = false;
 	if (nes.board->screen) {
-		nes.board->screen(&nes, &width, &height);
+		nes.board->screen(&nes, &width, &height, &whole);
 	}
-	if (width != lcdWidth || height != lcdHeight) {
+	if (whole && (filter || !lcdShrink)) {
+		width = height = 0;
+		whole = false;
+	}
+	if (width != lcdWidth || height != lcdHeight || whole != lcdWhole) {
 		lcdWidth = width;
 		lcdHeight = height;
+		lcdWhole = whole;
 		struct retro_game_geometry g;
 		geometry(&g);
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
@@ -1851,7 +1903,7 @@ void retro_run(void) {
 		return;
 	}
 	if (nes.board == &boardYuxing || nes.input.expansion == EXPANSION_KEYBOARD
-		|| nes.input.expansion == EXPANSION_VT_MAHJONG) {
+		|| nes.input.expansion == EXPANSION_VT_MAHJONG || nes.input.expansion == EXPANSION_VT_KEYPAD) {
 		memset(nes.keys, 0, sizeof(nes.keys));
 		for (unsigned key = 1; key < RETROK_LAST; key++) {
 			if (input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, key)) {
@@ -1895,6 +1947,12 @@ void retro_run(void) {
 	if (crossShown) {
 		drawCrosshair(scale);
 	}
+	// A handheld's text LCD, shown while R is held
+	const char* text = nes.board->text ? nes.board->text(&nes) : NULL;
+	if (text && input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R)) {
+		memset(&video[(NES_HEIGHT - 28) * NES_WIDTH * scale], 0, 18 * NES_WIDTH * scale * sizeof(uint16_t));
+		drawText(NES_HEIGHT - 25, text, 0xFFFF, scale);
+	}
 	if (filter) {
 		// Each line twice, the second dimmed as the scanline
 		static uint16_t tall[2 * COMPOSITE_WIDTH * NES_HEIGHT];
@@ -1910,6 +1968,25 @@ void retro_run(void) {
 		}
 		video_cb(tall + (2 * top * NES_WIDTH + left) * COMPOSITE_SCALE, (unsigned) width * COMPOSITE_SCALE, 2 * (unsigned) height,
 			COMPOSITE_WIDTH * sizeof(uint16_t));
+	} else if (lcdWhole) {
+		// Rows and columns dropped evenly
+		static uint16_t shrunk[NES_WIDTH * NES_HEIGHT];
+		for (int y = 0; y < height; y++) {
+			const uint16_t* line = &video[y * NES_HEIGHT / height * NES_WIDTH];
+			for (int x = 0; x < width; x++) {
+				shrunk[y * width + x] = line[x * NES_WIDTH / width];
+			}
+		}
+		video_cb(shrunk, (unsigned) width, (unsigned) height, (size_t) width * sizeof(uint16_t));
+	} else if (lcdWidth && lcdTurned()) {
+		// A quarter turn anticlockwise: the window's right column is the top row
+		static uint16_t turned[NES_WIDTH * NES_HEIGHT];
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++) {
+				turned[y * width + x] = video[x * NES_WIDTH + lcdWidth - 1 - y];
+			}
+		}
+		video_cb(turned, (unsigned) width, (unsigned) height, (size_t) width * sizeof(uint16_t));
 	} else {
 		video_cb(video + top * NES_WIDTH + left, (unsigned) width, (unsigned) height, NES_WIDTH * sizeof(uint16_t));
 	}
@@ -3193,6 +3270,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 void retro_unload_game(void) {
 	useSensor(-1);
 	lcdWidth = lcdHeight = 0;
+	lcdWhole = false;
 	if (parLoaded) {
 		parWriteSave(true);
 	}
