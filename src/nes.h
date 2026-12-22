@@ -210,8 +210,15 @@ struct Apu {
 	bool mixDirty;
 	// The frontend's mixer is on (nes.mixer)
 	bool stereo;
+	// Power-on's frame IRQ, off until the program first writes $4017 (states from before it have it clear)
+	bool irqHeld;
 	int32_t lastMix;
 };
+
+// Whether the frame counter's flag raises its IRQ
+static inline bool apuFrameIrqOn(const struct Apu* apu) {
+	return !apu->irqInhibit && !apu->irqHeld;
+}
 
 // The voices of the carts' sound chips, each with its own volume and position in the frontend's mix
 enum Voice {
@@ -690,6 +697,10 @@ uint8_t ppuReadRegister(struct NES*, uint16_t address);
 void ppuWriteRegister(struct NES*, uint16_t address, uint8_t value, uint8_t busBefore);
 bool ppuNmiOutput(const struct NES*);
 int ppuQuietDots(const struct NES*);
+// Whether a $2007 access is still going through the exact PPU's latches, on its way to moving v
+static inline bool ppuDataLatched(const struct Ppu* ppu) {
+	return ppu->rdSR | ppu->rdL[0] | ppu->rdL[2] | ppu->rdL[4] | ppu->wrSR | ppu->wrL[0] | ppu->wrL[2] | ppu->wrL[4];
+}
 
 // ppu-fast.c
 void fastRun(struct NES*, int dots);

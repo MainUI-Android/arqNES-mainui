@@ -274,7 +274,14 @@ What games show and play comes first; test ROMs that probe corners no game reach
 ## Testing
 
 - **AccuracyCoin:** 147 of 147 with Exact and Balanced, 132 with Fast.
-- **blargg's tests:** `apu_test` passes, with its DMC tests.
+- **blargg's tests:** `apu_test` passes, with its DMC tests, and so do `apu_reset` and his MMC3
+  tests (those for the older chip with a header that names it, NES 2.0 submapper 4). Two of his PPU
+  tests depend on how the console starts, and fail from arqNES's power-on:
+  - `sprite_overflow_tests/5.Emulator`, in Balanced and Exact. It turns rendering off partway through a
+    line, which corrupts a row of OAM that depends on the dot. From about four in five starting dots
+    it passes. Fast doesn't model the corruption.
+  - `ppu_vbl_nmi/10-even_odd_timing`, in Exact. It passes at one of the four CPU/PPU alignments a
+    console can start at; blargg notes that his tests fail at some.
 - **Speed changes:** every change made for speed is run across my games before and after, with a
   fixed button script, and has to leave the picture, the sound and the console's RAM unchanged in
   Fast and Balanced. Fast-forward's skipped frames have to leave the frame shown unchanged too.
@@ -357,8 +364,8 @@ the last frame; `coretest <core> <rom>` drives any libretro core and checks its 
 ## Known gaps
 
 - The fast PPU misses 15 of AccuracyCoin's 147 tests, on behavior no game is known to depend on.
-- Three of blargg's APU reset tests fail: what a soft reset leaves in the frame counter and length
-  counters.
+- The frame counter's IRQ stays off from power-on until a game first writes `$4017`, where the console
+  starts with it on: some clones' carts hang with it. `$4015` shows its flag as the console does.
 - Overclock gives games extra CPU time each frame; a few games misbehave with it.
 - The app's netplay connects only to another arq_nes, not to RetroArch.
 
@@ -371,7 +378,8 @@ Code taken from other projects, each under its own license (see License):
 - **FCEUmm** (Xodnizel, CaH4e3, NewRisingSun, the libretro team and others, GPL-2.0-or-later): the
   cartridge boards in `src/fceu/boards/` and the mapping functions they use, and the palettes in
   `libretro/palettes.inc`.
-- **emu2413** (Mitsutaka Okazaki, MIT): VRC7 sound, in `src/sound/`.
+- **emu2413** (Mitsutaka Okazaki, MIT) and **ares** (ares team, ISC): what the VRC7's and the karaoke
+  board's FM synthesizer is made from, in Arqulators' `snd/opll`.
 - **MAME** (BSD-3-Clause): the VS. System and PlayChoice-10 sets' chip layouts, boards, PPUs and
   controllers, read from its drivers by `tools/arcadesets.py` into `src/arcade-sets.inc`, and the
   VT02, VT03, VT09 and VT369 sets and their controls, by `tools/vtsets.py` into `src/vt-sets.inc`.
@@ -406,5 +414,4 @@ Distributed under the GNU General Public License, version 2 or (at your option) 
 | --- | --- |
 | `src/`, `libretro/`, `tests/`, `tools/`, `app/`, `app.cmake` | GPL-2.0-or-later; `src/ppu.c` and `src/apu.c` follow TriCNES (MIT, `LICENSES/MIT.txt`) |
 | `src/fceu/` | GPL-2.0-or-later, from FCEUmm |
-| `src/sound/emu2413.*` | MIT (`LICENSES/MIT-emu2413.txt`) |
-| `arqulators/` | its own notices: GPL-2.0-or-later, `libretro/libretro.h` MIT, with the fonts under the SIL Open Font License 1.1 and its `deps/` MIT and public domain |
+| `arqulators/` | its own notices: GPL-2.0-or-later, `snd/opll` with emu2413's MIT (`LICENSES/MIT-emu2413.txt`) and ares's ISC notices, `libretro/libretro.h` MIT, with the fonts under the SIL Open Font License 1.1 and its `deps/` MIT and public domain |
