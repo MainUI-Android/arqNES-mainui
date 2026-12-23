@@ -732,8 +732,8 @@ static void geometry(struct retro_game_geometry* g) {
 		g->aspect_ratio = (float) width / height;
 		break;
 	default:
-		// The TV's 4:3 for the whole picture, cropped in proportion
-		g->aspect_ratio = (4.0f / 3.0f) * (width / (float) NES_WIDTH) / (height / (float) NES_HEIGHT);
+		// The TV's 4:3: what its overscan leaves, which the crop stands for, fills the screen
+		g->aspect_ratio = 4.0f / 3.0f;
 		break;
 	}
 	g->aspect_ratio *= count;
@@ -3322,11 +3322,7 @@ bool retro_serialize(void* data, size_t size) {
 	return nesSaveState(&nes, data, first) && nesSaveState(&sub, (uint8_t*) data + first, second);
 }
 
-bool retro_unserialize(const void* data, size_t size) {
-	checkNetplay();
-	if (!loaded) {
-		return false;
-	}
+static bool loadState(const uint8_t* data, size_t size) {
 	// One board's state checks its own size (1.1's are a little shorter). A state loaded before the
 	// first frame keeps its own save RAM, as it does in one block; one refused leaves the save alone.
 	if (!nes.dual) {
@@ -3343,10 +3339,22 @@ bool retro_unserialize(const void* data, size_t size) {
 	if (!nesLoadStateDual(&nes, &sub, data, first, second)) {
 		return false;
 	}
-	memcpy(vsShared, (const uint8_t*) data + first + second, sizeof(vsShared));
-	memcpy(subPicture, (const uint8_t*) data + first + second + sizeof(vsShared), sizeof(subPicture));
-	memcpy(sub.frameBuffer, (const uint8_t*) data + first + second + sizeof(vsShared) + sizeof(subPicture), sizeof(subPicture));
+	memcpy(vsShared, data + first + second, sizeof(vsShared));
+	memcpy(subPicture, data + first + second + sizeof(vsShared), sizeof(subPicture));
+	memcpy(sub.frameBuffer, data + first + second + sizeof(vsShared) + sizeof(subPicture), sizeof(subPicture));
 	return true;
+}
+
+bool retro_unserialize(const void* data, size_t size) {
+	checkNetplay();
+	if (!loaded || !data) {
+		return false;
+	}
+	// A state from before version 2 has another size too, the one its build gave for this game
+	uint8_t* const upgraded = nesStateUpgrade(&nes, data, &size);
+	bool const ok = loadState(upgraded ? upgraded : data, size);
+	free(upgraded);
+	return ok;
 }
 
 void retro_cheat_reset(void) {
