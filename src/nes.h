@@ -27,12 +27,13 @@ struct NES;
 
 // Opcode bits a scrambled one-chip NES swaps as it fetches them, or a VT32's key it XORs them with
 enum { OPCODE_SWAP_NONE, OPCODE_SWAP_5_6, OPCODE_SWAP_1_4, OPCODE_SWAP_XOR, OPCODE_SWAP_4_5, OPCODE_SWAP_6_7_1_2,
-	OPCODE_SWAP_4_5_1_2, OPCODE_SWAP_6_7, OPCODE_SWAP_OFF = 0x80 };
+	OPCODE_SWAP_4_5_1_2, OPCODE_SWAP_6_7, OPCODE_SWAP_KIND = 7, OPCODE_SWAP_OTHER = 0x40, OPCODE_SWAP_OFF = 0x80 };
 
 struct Cpu {
 	uint16_t pc;
 	uint8_t a, x, y, s, p;
-	// A scrambled one-chip NES's opcode fetch (OPCODE_SWAP_*), with bit 7 set while it's switched off
+	// A scrambled one-chip NES's opcode fetch (OPCODE_SWAP_*), with bit 7 set while it's switched off and
+	// bit 6 while it swaps bits 6-7 and 1-2 instead
 	uint8_t opcodeSwap;
 	uint64_t cycles;
 	uint8_t irqLine;
@@ -311,6 +312,8 @@ struct Board {
 	// those, which registerWrite and registerRead take and the PPU doesn't see; NULL for none
 	bool (*ownsRegister)(struct NES*, uint16_t address);
 	uint8_t (*registerRead)(struct NES*, uint16_t address);
+	// $2000 bit 7 reads as set through the vertical blank, whatever $2002 has been read
+	bool blankAt2000;
 	// Writes to $4014 the board's own DMA takes (returning true) instead of the CPU's
 	bool (*spriteDma)(struct NES*, uint8_t page);
 	// For a board watching every PPU address (not an MMC3's A12 filter) whose watch can't raise its IRQ:
@@ -459,7 +462,8 @@ struct InputState {
 	uint8_t lastWrite;
 	uint8_t vsCounter;
 	// The VT pinball's plunger (reads into its low or high stretch, and whether high), or the mahjong
-	// panel's row
+	// panel's row and the tile its controller marks. A drawing pad has its D-pad's hold and whether that
+	// moved the pen last, and the pen's place in knob.
 	uint8_t vtCount, vtHigh;
 };
 
@@ -552,6 +556,10 @@ struct NES {
 	bool hasJumper;
 	// Buttons beyond a pad's eight, for the plug-and-play sets that have them: bit 0 X, 1 Y, 2 L
 	uint8_t extraButtons;
+	// What console RAM holds at power-on (enum PowerRam), the frontend's setting: real RAM starts unknown
+	uint8_t powerRam;
+	// The output filters after the APU (enum ConsoleSound), the frontend's setting
+	uint8_t consoleSound;
 
 	// Options that leave the hardware behind. Overclocking adds overclockLines lines each frame, in
 	// vblank or after the picture (overclockPostRender): the PPU repeats an idle line that many times
@@ -612,6 +620,11 @@ bool cartLoad(struct NES*, const uint8_t* data, size_t size);
 void cartFree(struct NES*);
 
 // nes.c
+// Console RAM at power-on: all $FF; runs of two $00 bytes and two $FF; all $00
+enum PowerRam { POWER_RAM_FF, POWER_RAM_RUNS, POWER_RAM_00 };
+// The output filters: the NES's 90 Hz high-pass and 14 kHz low-pass, or the Famicom's 37 Hz high-pass
+enum ConsoleSound { CONSOLE_SOUND_NES, CONSOLE_SOUND_FAMICOM };
+
 void nesInit(struct NES*);
 bool nesLoad(struct NES*, const uint8_t* data, size_t size);
 void nesReset(struct NES*, bool hard);
@@ -736,6 +749,8 @@ static inline void nesBoardWriteSync(struct NES* nes) {
 void cartLevelsStart(struct NES*, int cycles);
 void cartLevelsPut(struct NES*, int32_t level, int cycles);
 int32_t cartLevelsSum(uint64_t first, uint64_t last, float sides[2]);
+// CPU cycles between the DMC's output clocks at the rate $4010 set
+int nesDmcPeriod(const struct NES*);
 void nesPpuSyncAhead(struct NES*, int clocks);
 void cpuReset(struct NES*, bool hard);
 void cpuStep(struct NES*);
@@ -757,6 +772,8 @@ void ppuReset(struct NES*, bool hard);
 void ppuStep(struct NES*);
 void ppuHalfStep(struct NES*);
 uint8_t ppuReadRegister(struct NES*, uint16_t address);
+// Whether the PPU, as caught up, is on one of the vertical blank's lines
+bool ppuBlanking(const struct NES*);
 void ppuWriteRegister(struct NES*, uint16_t address, uint8_t value, uint8_t busBefore);
 bool ppuNmiOutput(const struct NES*);
 int ppuQuietDots(const struct NES*);

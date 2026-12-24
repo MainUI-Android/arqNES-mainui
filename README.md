@@ -35,8 +35,10 @@ desktops.
 - MAME's V.R. Technology VT02, VT03, VT09 and VT369 plug-and-play sets, the same way. The pinball's
   plunger is Down (hold, then let go) and its flippers B or Left and A or Right. The mahjong panel is
   on the keyboard with Game Focus on: tiles A-N on their letters, Kan left Ctrl, Pon left Alt, Chi
-  Space, Reach left Shift, Ron Z; Start and Select stay on the controller. A drawing pad's pen is the
-  mouse (its button presses the tip) or a touch; hold R to see that handheld's text display.
+  Space, Reach left Shift, Ron Z; Start and Select stay on the controller. Or the controller plays it
+  all: Left and Right mark a tile, A plays it, B is Pon, Y Chi, X Kan, L Reach and R Ron. A drawing
+  pad's pen is the mouse (its button presses the tip), a touch, or the D-pad with Y held to draw; hold
+  R to see that handheld's text display. RetroArch's netplay carries only the controller's controls.
 - NSF music files, with a small player.
 - Cheat cartridges, run as themselves:
   - The Game Genie option plugs the Game Genie in between the console and any cart game you load,
@@ -107,6 +109,7 @@ only with Layer Selection or Channel Selection on.
 | System | Region | Auto (from the header), NTSC, PAL, Dendy |
 | | PPU Accuracy (applies when a game is loaded) | Fast, Balanced, Exact |
 | | Overclock | Off, 2x, 3x or 4x between frames, 2x or 3x after the picture |
+| | Power-On RAM (applies when a game is loaded) | All $FF, Runs of $00 and $FF, All $00 (real consoles differ; a few games only start with one) |
 | | Disk System Fast Loading | Off, On (up to 16 times as fast while the drive reads or writes) |
 | | Game Genie (restarts the console) | Off, On (the Game Genie from the system folder, between the console and the game) |
 | | Game on Top (restarts the console) | With a Pro Action Replay or Game Genie loaded as the game: None, or a game from the same folder (most recently played first, up to 126) |
@@ -121,7 +124,8 @@ only with Layer Selection or Channel Selection on.
 | | Crop Sides | 0, 4, 8, 12, 16 pixels |
 | | Layer Selection | Off, On (shows the switches below; Off shows everything) |
 | | Background, Sprites in Front, Sprites Behind the Background | Shown, Hidden |
-| Audio | Pulse 1, Pulse 2, Triangle, Noise, DMC (Samples) and Cart Sound Volume | 100%, 0% to 90% in tenths |
+| Audio | Console Sound | NES (90 Hz high-pass, 14 kHz low-pass), Famicom (37 Hz high-pass only) |
+| | Pulse 1, Pulse 2, Triangle, Noise, DMC (Samples) and Cart Sound Volume | 100%, 0% to 90% in tenths |
 | | The same channels' Position | Center, Left to Right in quarters |
 | | Each voice of the cart's sound chip: VRC6 Pulse 1, 2 and Sawtooth; VRC7 FM 1 to 6; Sunsoft 5B Square A, B and C; Namco 163 Wave 1 to 8; MMC5 Pulse 1, 2 and PCM (Samples) | Volume and Position as above, on top of Cart Sound Volume |
 | | Channel Selection | Off, On (shows the switches below; Off plays everything) |
@@ -363,6 +367,8 @@ the last frame; `coretest <core> <rom>` drives any libretro core and checks its 
 | `NESRUN_DISK="frame:side,..."` | Put a disk side in the drive from then, -1 for none |
 | `NESRUN_BIOS=<file>` | The Disk System BIOS |
 | `NESRUN_CHEAT=<codes>`, `NESRUN_JUMPER=n` | Cheats, and the cart's jumper setting |
+| `NESRUN_RAM=n` | Console RAM at power-on: 0 all $FF, 1 runs of $00 and $FF, 2 all $00 |
+| `NESRUN_FAMICOM=1` | The Famicom's output filter |
 | `NESRUN_OVERCLOCK=lines`, `NESRUN_POSTRENDER=1`, `NESRUN_SPRITES=1` | Overclock, after the picture; no sprite limit |
 | `NESRUN_SKIP=1` | Every frame but the last runs as one nobody sees |
 | `NESRUN_WAV=<file>`, `NESRUN_PPM=<file>`, `NESRUN_RAM=<file>` | Write the sound, the last frame, or the console's RAM |

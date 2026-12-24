@@ -193,6 +193,12 @@ static struct OptionChoice overclockChoices[] = {
 	{ "3x (after the picture)", -2 },
 };
 
+static struct OptionChoice powerRamChoices[] = {
+	{ "All $FF", POWER_RAM_FF },
+	{ "Runs of $00 and $FF", POWER_RAM_RUNS },
+	{ "All $00", POWER_RAM_00 },
+};
+
 // Turbo: frames per press and release
 enum { TURBO_FEWEST = 2, TURBO_MOST = 120 };
 
@@ -375,6 +381,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "system", { { "Off", NULL }, { "2x (vblank)", "2x (between frames)" }, { "3x (vblank)", "3x (between frames)" },
 		{ "4x (vblank)", "4x (between frames)" }, { "2x (after the picture)", NULL }, { "3x (after the picture)", NULL },
 		{ NULL, NULL } }, "Off" },
+	{ "arq_nes_power_ram", "Power-On RAM", NULL,
+		"What the console's RAM holds when it's switched on. Real consoles differ, and a few games only "
+		"start with one of these. Takes effect when a game is loaded.",
+		NULL, "system", { { "All $FF", NULL }, { "Runs of $00 and $FF", NULL }, { "All $00", NULL }, { NULL, NULL } }, "All $FF" },
 	{ "arq_nes_vs_ppu", "PPU", NULL, "The board's PPU, which sets its colors. Auto follows an NES 2.0 header, or the RP2C03.",
 		NULL, "system_vs", { { "Auto", NULL }, { "RP2C03", NULL }, { "RP2C04-0001", NULL }, { "RP2C04-0002", NULL }, { "RP2C04-0003", NULL },
 		{ "RP2C04-0004", NULL }, { "RC2C05-01", NULL }, { "RC2C05-02", NULL }, { "RC2C05-03", NULL }, { "RC2C05-04", NULL },
@@ -431,6 +441,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_nes_crop_horizontal", "Crop Sides", NULL,
 		"Pixels hidden at the left and right edges.",
 		NULL, "video", { { "0", NULL }, { "4", NULL }, { "8", NULL }, { "12", NULL }, { "16", NULL }, { NULL, NULL } }, "0" },
+	{ "arq_nes_console_sound", "Console Sound", NULL,
+		"The filters after the sound chip. NES: a high-pass at 90 Hz and a low-pass at 14 kHz. Famicom: a "
+		"high-pass at 37 Hz only, with more bass and treble.",
+		NULL, "audio", { { "NES", NULL }, { "Famicom", NULL }, { NULL, NULL } }, "NES" },
 	{ "arq_nes_volume_pulse1", "Pulse 1 Volume", NULL, NULL, NULL, "audio", VOLUME_VALUES, "100%" },
 	{ "arq_nes_pan_pulse1", "Pulse 1 Position", NULL, NULL, NULL, "audio", PAN_VALUES, "Center" },
 	{ "arq_nes_volume_pulse2", "Pulse 2 Volume", NULL, NULL, NULL, "audio", VOLUME_VALUES, "100%" },
@@ -622,6 +636,8 @@ static int aspect, cropVertical, cropHorizontal, filter, scanlines = 256;
 // A handheld's LCD window, from the top left, in place of the crop (width 0 for none)
 static int lcdWidth, lcdHeight;
 static bool lcdShrink;
+// What a MAME set needs beyond its image
+static struct ArcadeSetup arcadeSetup;
 
 enum { SCREENS_BOTH, SCREENS_MAIN, SCREENS_SECOND };
 static int screens;
@@ -651,6 +667,8 @@ static bool muted(const char* key) {
 // A side's gain falls as the channel moves to the other side
 static void readSoundOptions(void) {
 	static const char* keys[MIX_CHANNELS] = { "pulse1", "pulse2", "triangle", "noise", "dmc", "cart" };
+	nes.consoleSound = sub.consoleSound =
+		optionIs(environ_cb, "arq_nes_console_sound", "Famicom") ? CONSOLE_SOUND_FAMICOM : CONSOLE_SOUND_NES;
 	nes.mixer.custom = false;
 	for (int c = 0; c < MIX_CHANNELS; c++) {
 		char key[32];
@@ -700,16 +718,19 @@ static void readVideoOptions(void) {
 }
 
 // The part of the picture shown: the crop's, or the LCD window. A window taller than wide is a
-// landscape panel the handheld fills a quarter turn round, so it's shown turned back.
+// landscape panel the handheld fills a quarter turn round, so it's shown turned back, as is the whole
+// picture of a handheld that draws all of it that way.
 static bool lcdTurned(void) {
-	return lcdHeight > lcdWidth && !filter;
+	return !filter && (lcdWidth ? lcdHeight > lcdWidth : arcadeSetup.controls == ARCADE_TURNED);
 }
 
 static void shownArea(int* left, int* top, int* width, int* height) {
 	*left = lcdWidth ? 0 : cropHorizontal;
 	*top = lcdWidth ? 0 : cropVertical;
-	*width = lcdWidth ? (lcdTurned() ? lcdHeight : lcdWidth) : NES_WIDTH - 2 * cropHorizontal;
-	*height = lcdWidth ? (lcdTurned() ? lcdWidth : lcdHeight) : NES_HEIGHT - 2 * cropVertical;
+	int const w = lcdWidth ? lcdWidth : NES_WIDTH - 2 * cropHorizontal;
+	int const h = lcdWidth ? lcdHeight : NES_HEIGHT - 2 * cropVertical;
+	*width = lcdTurned() ? h : w;
+	*height = lcdTurned() ? w : h;
 }
 
 static void geometry(struct retro_game_geometry* g) {
@@ -724,7 +745,8 @@ static void geometry(struct retro_game_geometry* g) {
 	g->base_height = filter ? 2 * height : height;
 	g->max_width = 2 * COMPOSITE_WIDTH;
 	g->max_height = 2 * NES_HEIGHT;
-	switch (lcdWidth ? ASPECT_SQUARE : aspect) {
+	// A whole picture turned back is stretched over the handheld's 4:3 screen
+	switch (lcdWidth ? ASPECT_SQUARE : lcdTurned() ? ASPECT_TV : aspect) {
 	case ASPECT_PAR:
 		g->aspect_ratio = width * pixel / height;
 		break;
@@ -1214,8 +1236,6 @@ static bool allowOpposing;
 static bool leftStickDpad;
 static unsigned turboFrame;
 static int fourPlayers, expansion, zapperAim, zapperSpeed = 100;
-// What a MAME set needs beyond its image
-static struct ArcadeSetup arcadeSetup;
 static int motionSensor, motionSpeed = 100, motionRotation, stickInvert, motionInvert;
 static bool motionWhole;
 static int vsSwap;
@@ -1354,6 +1374,7 @@ static int touchX, touchY, touchFrames;
 // The crosshair the mouse and stick move, in 256ths of a pixel, and whether it's drawn
 static int crossX = 128 << 8, crossY = 120 << 8;
 static bool crossShown;
+enum { MAHJONG_TILES = 14 };
 static int stickX = -1, stickY;
 
 // Fine aim: the crosshair's speed in 256ths, from all of it down to a quarter as L2 is pulled
@@ -1527,6 +1548,89 @@ static void drawCrosshair(int scale) {
 	}
 }
 
+// A drawing pad's pen: a touch, the mouse with its button, or controller 1's D-pad with Y. Netplay
+// carries only the controller. The pen's place is kept in the state, from the screen's middle, for
+// the frames netplay and run-ahead go back over; vtHigh is whether the D-pad moved it last.
+static void readPen(void) {
+	struct InputConfig* in = &nes.input;
+	struct InputState* st = &nes.inputState;
+	static int mouseX, mouseY;
+	int penX = NES_WIDTH / 2 + (int16_t) st->knob[0], penY = NES_HEIGHT / 2 + (int16_t) st->knob[1];
+	bool touch = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+	bool click = input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER);
+	int x = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X)
+		: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
+	int y = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y)
+		: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
+	int left = cropHorizontal, top = cropVertical, width = NES_WIDTH - 2 * left, height = NES_HEIGHT - 2 * top;
+	// No mouse (or netplay) reads 0, 0
+	if (touch || click || ((x || y) && (x != mouseX || y != mouseY))) {
+		penX = left + (x + 0x7FFF) * width / 0xFFFF;
+		penY = top + (y + 0x7FFF) * height / 0xFFFF;
+		st->vtHigh = 0;
+	}
+	if (!touch) {
+		mouseX = x;
+		mouseY = y;
+	}
+	// The game has the D-pad's Up and Down lines on the drawing pad's
+	uint8_t const pad = nes.pads[0] & 0xF0;
+	nes.pads[0] &= 0x0F;
+	st->vtCount = pad ? (uint8_t) (st->vtCount + (st->vtCount < 0xFF)) : 0;
+	if (pad) {
+		int const step = 1 + (st->vtCount > 8) + (st->vtCount > 24);
+		penX += pad & 0x80 ? step : pad & 0x40 ? -step : 0;
+		penY += pad & 0x20 ? step : pad & 0x10 ? -step : 0;
+		st->vtHigh = 1;
+	}
+	penX = penX < left ? left : penX >= left + width ? left + width - 1 : penX;
+	penY = penY < top ? top : penY >= top + height ? top + height - 1 : penY;
+	st->knob[0] = (uint16_t) (penX - NES_WIDTH / 2);
+	st->knob[1] = (uint16_t) (penY - NES_HEIGHT / 2);
+	in->zapperX = (int16_t) penX;
+	in->zapperY = (int16_t) penY;
+	in->zapperTrigger = touch || click || (nes.extraButtons & 2);
+	crossShown = st->vtHigh;
+	crossX = penX << 8;
+	crossY = penY << 8;
+}
+
+// The mahjong panel from controller 1, for netplay and devices with no keyboard: Left and Right pick a
+// tile's letter (vtHigh, kept in the state), A presses it, and the other buttons are the calls
+static void mahjongPad(void) {
+	struct InputState* st = &nes.inputState;
+	uint8_t const pad = nes.pads[0], turn = pad & 0xC0;
+	// Held, it goes on after 20 frames, a letter each 6
+	st->knob[0] = turn ? (uint16_t) (st->knob[0] + 1) : 0;
+	int const move = st->knob[0] == 1 || (st->knob[0] > 20 && st->knob[0] % 6 == 0) ? (turn & 0x80 ? 1 : MAHJONG_TILES - 1) : 0;
+	st->vtHigh = (uint8_t) ((st->vtHigh + move) % MAHJONG_TILES);
+	// The mark shows for 10 seconds after the pad's last use (knob[1]); while it's hidden, A only shows
+	// it (powerLow[0], until A is let go)
+	st->powerLow[0] = (pad & 1) && (st->powerLow[0] || !st->knob[1]);
+	st->knob[1] = turn || (pad & 1) ? 600 : (uint16_t) (st->knob[1] - (st->knob[1] > 0));
+	bool ron = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R);
+	const uint16_t keys[] = { (pad & 1) && !st->powerLow[0] ? RETROK_a + st->vtHigh : 0,
+		pad & 2 ? RETROK_LALT : 0, nes.extraButtons & 1 ? RETROK_LCTRL : 0,
+		nes.extraButtons & 2 ? RETROK_SPACE : 0, nes.extraButtons & 4 ? RETROK_LSHIFT : 0, ron ? RETROK_z : 0 };
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		if (keys[i]) {
+			nes.keys[keys[i] >> 3] |= 1 << (keys[i] & 7);
+		}
+	}
+}
+
+// The mark on the tile A plays: its letter's cell in inverse, and a line under it
+static void drawTileMark(int scale) {
+	int const left = 8 + nes.inputState.vtHigh * 16;
+	for (int y = 192; y < 229; y++) {
+		if (y < 201 || y > 225) {
+			for (int x = left * scale; x < (left + 16) * scale; x++) {
+				video[y * NES_WIDTH * scale + x] ^= 0xFFFF;
+			}
+		}
+	}
+}
+
 static void readDevices(void) {
 	struct InputConfig* in = &nes.input;
 	crossShown = false;
@@ -1546,11 +1650,12 @@ static void readDevices(void) {
 	if (arcadeSetup.controls > ARCADE_BUILT_IN_PADS) {
 		static const uint8_t controls[] = { EXPANSION_NONE, EXPANSION_NONE, EXPANSION_VT_SENSOR, EXPANSION_VT_PINBALL,
 			EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION, EXPANSION_VT_BUTTONS, EXPANSION_VT_SWITCHES, EXPANSION_NONE,
-			EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING };
+			EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING, EXPANSION_NONE };
 		in->expansion = controls[arcadeSetup.controls];
 	}
 	extraButtons = arcadeSetup.controls == ARCADE_PINBALL || arcadeSetup.controls == ARCADE_BUTTONS
-		|| arcadeSetup.controls == ARCADE_SWITCHES || arcadeSetup.controls == ARCADE_KEYPAD;
+		|| arcadeSetup.controls == ARCADE_SWITCHES || arcadeSetup.controls == ARCADE_KEYPAD
+		|| arcadeSetup.controls == ARCADE_MAHJONG || arcadeSetup.controls == ARCADE_DRAWING;
 	nes.extraButtons = 0;
 	if (extraButtons) {
 		static const unsigned ids[3] = { RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_L };
@@ -1558,9 +1663,15 @@ static void readDevices(void) {
 			nes.extraButtons |= (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, ids[i]) != 0) << i;
 		}
 	}
+	// A d-pad wired a quarter turn round, set right for a picture shown turned back
+	bool const turned = arcadeSetup.controls == ARCADE_TURNED && !filter;
 	for (unsigned port = 0; port < 2; port++) {
 		nes.pads[port] = in->device[port] == DEVICE_PAD ? readPad(port) : 0;
 		in->pads[port] = fourPlayers ? readPad(port + 2) : 0;
+		if (turned) {
+			uint8_t const pad = nes.pads[port];
+			nes.pads[port] = (pad & 0x0F) | (pad & 0x80 ? 0x20 : 0) | (pad & 0x40 ? 0x10 : 0) | (pad & 0x20 ? 0x40 : 0) | (pad & 0x10 ? 0x80 : 0);
+		}
 	}
 	if (arcadeSetup.controls == ARCADE_UP_DOWN_FIRST) {
 		uint8_t pad = nes.pads[0];
@@ -1655,17 +1766,8 @@ static void readDevices(void) {
 	if (in->expansion == EXPANSION_MAT) {
 		in->powerPad = readMat(0);
 	}
-	// A drawing pad's pen: a touch, or the mouse with its button
 	if (in->expansion == EXPANSION_VT_DRAWING) {
-		bool touch = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
-		int x = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X)
-			: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
-		int y = touch ? input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y)
-			: input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
-		int width = NES_WIDTH - 2 * cropHorizontal, height = NES_HEIGHT - 2 * cropVertical;
-		in->zapperTrigger = touch || input_state_cb(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER);
-		in->zapperX = (int16_t) (cropHorizontal + (x + 0x7FFF) * width / 0xFFFF);
-		in->zapperY = (int16_t) (cropVertical + (y + 0x7FFF) * height / 0xFFFF);
+		readPen();
 	}
 }
 
@@ -1910,6 +2012,9 @@ void retro_run(void) {
 				nes.keys[key >> 3] |= 1 << (key & 7);
 			}
 		}
+		if (nes.input.expansion == EXPANSION_VT_MAHJONG) {
+			mahjongPad();
+		}
 	}
 	if (nes.dual) {
 		runDual();
@@ -1953,6 +2058,9 @@ void retro_run(void) {
 		memset(&video[(NES_HEIGHT - 28) * NES_WIDTH * scale], 0, 18 * NES_WIDTH * scale * sizeof(uint16_t));
 		drawText(NES_HEIGHT - 25, text, 0xFFFF, scale);
 	}
+	if (nes.input.expansion == EXPANSION_VT_MAHJONG && nes.inputState.knob[1]) {
+		drawTileMark(scale);
+	}
 	if (filter) {
 		// Each line twice, the second dimmed as the scanline
 		static uint16_t tall[2 * COMPOSITE_WIDTH * NES_HEIGHT];
@@ -1978,12 +2086,12 @@ void retro_run(void) {
 			}
 		}
 		video_cb(shrunk, (unsigned) width, (unsigned) height, (size_t) width * sizeof(uint16_t));
-	} else if (lcdWidth && lcdTurned()) {
-		// A quarter turn anticlockwise: the window's right column is the top row
+	} else if (lcdTurned()) {
+		// A quarter turn anticlockwise: the right column is the top row
 		static uint16_t turned[NES_WIDTH * NES_HEIGHT];
 		for (int y = 0; y < height; y++) {
 			for (int x = 0; x < width; x++) {
-				turned[y * width + x] = video[x * NES_WIDTH + lcdWidth - 1 - y];
+				turned[y * width + x] = video[(top + x) * NES_WIDTH + left + height - 1 - y];
 			}
 		}
 		video_cb(turned, (unsigned) width, (unsigned) height, (size_t) width * sizeof(uint16_t));
@@ -3188,6 +3296,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	nesInit(&sub);
 	sub.exactPpu = nes.exactPpu;
 	sub.dotPpu = nes.dotPpu;
+	nes.powerRam = sub.powerRam = optionChoice(environ_cb, "arq_nes_power_ram", powerRamChoices, 3, POWER_RAM_FF);
 	sub.audioOut = subAudio;
 	sub.audioCapacity = sizeof(subAudio) / sizeof(subAudio[0]);
 	memset(subPicture, 0, sizeof(subPicture));

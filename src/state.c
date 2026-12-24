@@ -188,6 +188,8 @@ bool nesSaveState(struct NES* nes, void* data, size_t size) {
 	LEAVE_OUT(exactPpu);
 	LEAVE_OUT(dotPpu);
 	LEAVE_OUT(jumper);
+	LEAVE_OUT(powerRam);
+	LEAVE_OUT(consoleSound);
 	LEAVE_OUT(cheatPages);
 	LEAVE_OUT(overclockLines);
 	LEAVE_OUT(overclockPostRender);
@@ -363,7 +365,7 @@ static bool machineChecked(struct NES* s) {
 		return false;
 	}
 	// What picks from a table or shifts, to the bits the hardware has
-	s->cpu.opcodeSwap &= OPCODE_SWAP_OFF | 7;
+	s->cpu.opcodeSwap &= OPCODE_SWAP_OFF | OPCODE_SWAP_OTHER | OPCODE_SWAP_KIND;
 	s->ppu.fineX &= 7;
 	s->ppu.vramReadAddress &= 0x3FFF;
 	s->ppu.vramWriteAddress &= 0x3FFF;
@@ -422,6 +424,8 @@ static bool stateChecked(struct NES* nes, const uint8_t* in, size_t size, const 
 	s->pads[1] = nes->pads[1];
 	s->fdsBios = nes->fdsBios;
 	s->jumper = nes->jumper;
+	s->powerRam = nes->powerRam;
+	s->consoleSound = nes->consoleSound;
 	memcpy(s->cheats, nes->cheats, sizeof(s->cheats));
 	s->cheatCount = nes->cheatCount;
 	s->input = nes->input;

@@ -14,7 +14,8 @@ const struct Board* boardFind(const struct Cart* cart) {
 	case 0:
 		return &boardNrom;
 	case 256:
-		return cart->nes2 && (cart->header[7] & 3) == 3 && (cart->header[13] & 0x0F) == 10 ? &boardVt369 : &boardOneBus;
+		return !cart->nes2 || (cart->header[7] & 3) != 3 ? &boardOneBus : (cart->header[13] & 0x0F) == 10 ? &boardVt369 :
+			(cart->header[13] & 0x0F) == 9 ? &boardVt32 : &boardOneBus;
 	case 20:
 		return &boardFds;
 	case NSF_MAPPER:
@@ -122,6 +123,22 @@ const struct Board* boardFind(const struct Cart* cart) {
 		return &boardNamco108;
 	case 210:
 		return &boardNamco175;
+	case 31:
+		return &board31;
+	case 218:
+		return &board218;
+	case 260:
+		return &board260;
+	case 314:
+		return &board314;
+	case 399:
+		return &board399;
+	case 284:
+		return &boardDrip;
+	case 682:
+		return &boardRainbow;
+	case 412:
+		return &board412;
 	default: {
 		const struct Board* board = discreteFind(mapper, submapper);
 		return board ? board : fceuFind(mapper);

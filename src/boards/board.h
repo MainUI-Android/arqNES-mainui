@@ -105,6 +105,18 @@ BOARD(boardVrc7);
 BOARD(boardFk23c);
 BOARD(boardCoolboy);
 BOARD(board8237);
+BOARD(board260);
+BOARD(board412);
+
+// homebrew.c
+BOARD(board31);
+BOARD(board218);
+BOARD(board314);
+BOARD(board399);
+BOARD(boardDrip);
+
+// rainbow.c
+BOARD(boardRainbow);
 
 // sachen.c
 BOARD(boardS8259);
@@ -117,6 +129,7 @@ BOARD(boardJy);
 
 // onebus.c
 BOARD(boardOneBus);
+BOARD(boardVt32);
 BOARD(boardVt369);
 
 // bandai.c

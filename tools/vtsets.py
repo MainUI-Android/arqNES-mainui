@@ -97,7 +97,9 @@ classes = { 'nes_vt_wldsoctv_state': 'ARCADE_SENSOR', 'nes_vt_waixing_alt_sporzp
     'nes_vt_waixing_alt_lg600fr_state': 'ARCADE_KEYPAD',
     'nes_vt_ablpinb_state': 'ARCADE_PINBALL', 'nes_vt_tvmjfc_state': 'ARCADE_MAHJONG' }
 # Input layouts with buttons or switches on the extra inputs, or the pad's bits in another order
-layouts = { 'majgnc': 'ARCADE_BUTTONS', 'timetp36': 'ARCADE_SWITCHES', 'lxnoddy': 'ARCADE_UP_DOWN_FIRST' }
+# (vt369_rot: the d-pad a quarter turn round)
+layouts = { 'majgnc': 'ARCADE_BUTTONS', 'timetp36': 'ARCADE_SWITCHES', 'lxnoddy': 'ARCADE_UP_DOWN_FIRST',
+    'vt369_rot': 'ARCADE_TURNED' }
 # Boards with a drawing pad, by MAME's machine
 machines = { 'nes_vt_senwld_512kb': 'ARCADE_DRAWING' }
 controls = []
@@ -119,6 +121,9 @@ for m in re.finditer(r'^CONS\(\s*[^,]+,\s*(\w+),\s*(\w+),\s*\w+,\s*(\w+),\s*(\w+
     if int(at, 16) != 0 or size % 0x4000:
         continue
     sub, pal, swap, console, lines = v
+    # MAME leaves the half of a VT32's 64 MB past the chip's addresses unreachable; $412C's lines reach it
+    if console == 9 and lines == 1 and size == 0x4000000:
+        lines = 7
     # One A25 line reaches 64 MB of a bigger chip, A25-A26 128 MB
     if console == 10 and lines and lines <= 4:
         size = min(size, 0x8000000 if lines == 3 else 0x4000000)
@@ -174,7 +179,7 @@ for name, parent, crc, size, pal, sub, console, lines, introm, serial, ram, star
     # A VT32's 32 KB of work RAM (8 KB of CPU RAM and the extended palette among it) and 8 KB of CHR RAM
     vt32 = console == 9
     h = [0x4E, 0x45, 0x53, 0x1A, prg, chr_, 0x00, 0x0B if console else 0x08, 0x01 | sub << 4,
-        prgHigh | chrHigh << 4, 0x09 if vt32 else 0x0B if ram64 else 0x07, 0x07 if vt32 or ram else 0x00, 1 if pal else 0, console | lines << 4,
+        prgHigh | chrHigh << 4, 0x09 if vt32 else 0x0B if ram64 else 0x07, 0x07 if vt32 or ram or lines == 8 else 0x00, 1 if pal else 0, console | lines << 4,
         0 if introm is None and serial is None else 1, 0x00]
     count = 2 + (introm is not None) + (serial is not None)
     misc = 0x1100 if serial is not None else 0 if introm is None else 0x1000

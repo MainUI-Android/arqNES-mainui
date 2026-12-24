@@ -48,10 +48,13 @@ taken from either.
 ## Timer IRQ
 
 - $4101 latch, $4102 reload and start, $4103 disable (and acknowledge), $4104 enable.
-- $410B bit 7 clocks it from PPU A12 (0) or horizontal sync (1). MAME counts it once a line, as each
-  of lines 0-223 ends, with rendering off too: it decrements and, once below zero with the IRQ enabled
-  and the picture shown, holds the CPU's IRQ until $4103. arqNES counts at dot 0 of lines 1-224 and
-  tells the CPU how long the IRQ stays quiet, so a game waiting mid-frame takes it on its line.
+- It works as the MMC3's does: a write to the latch doesn't stop it, and a line after it runs out it
+  starts over from the latch as it is then. Unmodified MMC3 games on these consoles need that, and
+  lines 224-239 counted, for a second split. MAME stops it at a latch write and at line 224.
+- $410B bit 7 clocks it from PPU A12 (0) or horizontal sync (1). arqNES counts either at dot 0 of lines
+  1-240, with rendering off too (the IRQ then stays off), and tells the CPU how long the IRQ stays
+  quiet, so a game waiting mid-frame takes it on its line. An MMC3 would also count the line before the
+  picture; V.R. Technology's own demo splits cleanly without it, and some VT09 menus with it.
 
 ## VT03 graphics
 
@@ -68,7 +71,8 @@ taken from either.
   $4106 bit 0 or $2018 bit 3) for the background, OAM attribute bits 2-4 for sprites.
 - OAM keeps attribute bits 2-4, which a 2C02 doesn't store, through $2004 and the OAM DMA.
 - arqNES draws a line again once the PPU has finished it, from the scroll and registers at its start;
-  the PPU's own pass still makes the fetches and sprite 0 hits.
+  the PPU's own pass still makes the fetches and sprite 0 hits. On sprite 0's lines its fetches read
+  the 16-colour and extended-bank tiles (through the read hook), or a title waiting on the hit hangs.
 - 12-bit colours to RGB from NewRisingSun's measurements of the chip (as in MAME's VT03 palette).
 
 ## DMA
@@ -111,7 +115,11 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   picture to the panel's size, dropping rows and columns evenly (an option shows it whole).
 - A 128x160 window holds a menu drawn a quarter turn round (the text runs up the screen) in every
   set that sets one up; on those handhelds the games use the same panel as 160x128, so the panel is
-  landscape and arqNES turns the window back to 160x128.
+  landscape and arqNES turns the window back to 160x128. The window doesn't say how the d-pad
+  is wired: the sets with MAME's rotated controls have it a quarter turn round too (Right is the
+  game's Down, Down its Left), the others' menus take it as it is. Two of the rotated sets draw the
+  whole picture that way with no window; MAME notes their screen stretches it to landscape, so
+  arqNES turns it back and shows it at 4:3.
 - $4130-$4137 (again at $4138): writing $4135 multiplies $4130-1 by $4134-5 into $4130-3; writing
   $4137 divides $4130-3 by $4136-7, quotient to $4130-3, remainder to $4134-5.
 - $411C bit 6: program bank $4112 at $6000 instead of RAM. Bit 7: the CPU at 3x and the new DMA
@@ -120,13 +128,20 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   with the APU and the sound CPU's clock on every third (NTSC only, as all these sets are).
 - Reads MAME gives fixed values: $415C $F0, $41B7 4, $4199 2 (serial ready); $418A random.
 - $4160-$4161 (12 bits): where the chip sees the flash start, in 8 KB, for program and graphics.
+- $2000 bit 7 reads as set through the vertical blank. MAME returns nothing there; programs in eight
+  sets wait on it with a loop until it's clear and one until it's set, and one hung for good without it.
 - Ports: $414A and $414B with $4148 their direction, $4152 and $4153 with $4150 (bit set: output).
   A port reads the last value written on its output bits and the pins on the rest; the directions read
   back. Games change single bits with read-modify-write, so a port that reads $FF breaks them.
 - Boards wire some of the ports past the chip: to the flash's top address lines (A25 from $4152 or
-  $411E bit 0, A25-A26 from $41E6 bits 0-1, A24 from port $4139 bit 1 with $4138 its direction, the
-  chip's own addresses then wrapping within 16 MB), or to a chip. arqNES keeps which in NES 2.0 byte
+  $411E bit 0, A25-A26 from $41E6 bits 0-1, A24 from port $4139 bit 1 with $4138 its direction or from
+  $410F bit 5, the chip's own addresses then wrapping within 16 MB), or to a chip. arqNES keeps which in NES 2.0 byte
   13's high nibble (board/onebus.c vt369Bank()).
+- $410B bits 4-5 make $8000-$FFFF writes act as MMC1 (2) or UNROM (3), as a VT32's $411D does. MAME
+  ignores them; every game one board's menu starts with them set is written for that mapper, and none of
+  the others is. MMC1 starts afresh as the mode is entered.
+- On the board with A24 on $410F bit 5, pattern banks past 16 MB ($4100 bit 3) are 8 KB of CHR RAM. Its
+  menu sets the bit for the games that upload their patterns, and for no others.
 - One protection chip is bit-banged like I2C: a start, a command byte and an 8-bit parameter each with
   a ninth clock, a stop, 20 rising clocks in all; it then shifts out 256 minus the parameter with its
   nibbles swapped. A table read from one such chip is exactly that, and the games check the answer the
@@ -178,7 +193,9 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 ### Sound CPU
 
 - A second 6502 on the 21.48 MHz crystal (12 cycles to the CPU's), held in reset until $4162 = $0D;
-  any other value holds it again. It reads its vectors from the sound RAM: reset at $7FC, the
+  any other value holds it again. The CPU reads the sound RAM as 0 while $4162 is 0: worked out from a
+  game whose reset vector points there, so that a BRK takes it to its real start in the IRQ vector (MAME
+  reads the RAM). The sound CPU reads its vectors from the sound RAM: reset at $7FC, the
   interrupt at $7F8. Its map: $0000-$17FF its own RAM, $1800-$1FFF the sound RAM, $4000-$4FFF the
   internal ROM; nothing else reads back but its registers.
 - Opcodes past the 6502's: $C2 PHX, $D2 PHY, $3C PLX, $34 PLY, $5A sets the data bank from A and $7A
@@ -203,7 +220,8 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   $4FF0-$4FFA that the sets only write. They swap other opcode bits: 4 and 5, 6 and 7 with 1 and 2, 4
   and 5 with 1 and 2, or 6 and 7, on at reset. $411C = $05 switches the swap off, $07 or $87 (bits
   4-5) or $C5 (bits 6-7 and 1-2) on again; on these chips it sets neither the fast mode nor the $6000
-  bank, as MAME has it. The chips swapping bits 4-5, 6-7 with 1-2 or 6-7 keep the VT03's 12-bit
+  bank, as MAME has it. A chip that starts with bits 4-5 takes $C5 too, then swapping 6-7 and 1-2: some
+  of one set's games write it and go on in code scrambled that way (MAME ignores it there). The chips swapping bits 4-5, 6-7 with 1-2 or 6-7 keep the VT03's 12-bit
   colours with $2010 bit 7 (their menus' art reads right only that way); the others have 15-bit RGB.
 
 ## VT32 (extended console type 9) and VT42xx
@@ -212,7 +230,9 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 - $412C: general-purpose lines, some wired to the flash's top address bits on bigger sets. They replace
   the chip's own top bits over a 16 MB window (32 MB with only A25 wired). arqNES keeps the wiring in
   NES 2.0 byte 13's high nibble, which the standard leaves 0: 1 none, 2 bit 0 on A25, 3 bit 2 on A24, 4
-  bit 1 on A24, 5 bits 0 and 1 on A25 and A24. $412C and $412D read a cartridge switch, 0 by default.
+  bit 1 on A24, 5 bits 0 and 1 on A25 and A24, 7 bit 0 on A25 for the program and bit 1 for the pattern
+  data. $412C and $412D read a cartridge switch, 0 by default.
+  A learning console's menu computes 7's two bits, and bits 2 and 3 the same way for a flash twice as big.
 - $412B is $412C's direction (bit clear: input; nesdev wiki, mapper 270). A VT09 handheld with a
   cartridge slot writes $412B = $61 and reads $412C bit 2, a strap; high, it writes $C0, $A0, $80 to
   $411E (write-only, an encryption control on later chips per mapper 296) and reads each back to pick
@@ -238,11 +258,31 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   half is $3F00-$3FFF as written, before the PPU's mirroring of $3F10 onto $3F00.
 - VT32 $201C = $0A, $2E or $6E: 16x16 tiles of 8-bit pixels. A tile is two name-table bytes (12-bit
   number), 16 to a row of 512 bytes, the next name table past the 16th; v picks the row, the tile's
-  half (bit 5) and its line. Pixels are 256 bytes a tile at $2017 x 2 KB + $2018 x 32 KB in the flash,
-  read with no bit swap. A pixel with bit 7 set takes its 12-bit colour from the first half's low and
-  high 128 bytes, others from the second half's; pixel 0 is the backdrop's colour and lets sprites show.
+  half (bit 5) and its line. Pixels are 256 bytes a tile at $2017 x 2 KB + $2018 x 32 KB + $4100's low
+  nibble x 4 MB in the flash, read with no bit swap. A pixel with bit 7 set takes its 12-bit colour from
+  the first half's low and high 128 bytes, others from the second half's; pixel 0 is the backdrop's
+  colour and lets sprites show.
+- VT32 $201C = $6D: two layers of 16x16 tiles of 4-bit pixels (128 bytes, the low nibble first), the name
+  table's second byte's top four bits above the pixel's. The front layer is at $2017 and scrolls; the
+  back one has the name table at $2400 and $2016's bank (stepped to animate it) and shows where the front
+  pixel is 0. $2008 and $2009, which the one program using this writes as 0 each frame, may scroll it.
+- VT32 $201C bits 2 and 5 ($2E, $6E, $6D): 32x32 sprites of 4-bit pixels, 512 bytes a tile with the low
+  nibble first, 64 tiles from each of $2012-$2015 (2 KB steps, with $2018 and $4100 as above). Attribute
+  bits 0-3 go above the pixel's four for a colour as the 8-bit tiles have; bits 5-7 are the NES's. How
+  many the chip shows on a line isn't known; arqNES shows them all. MAME draws them as 8x8 ones. All this
+  was worked out from the programs and their art.
 - VT32 12-bit colours are RGB, red in the low 4 bits, blue in the high.
 - VT32 reads: $4119 0 (also PAL), $4132 and $4134 latches, $414A random.
+- VT32 sample voices (worked out from the programs that use them; MAME has none): two of unsigned 8-bit
+  samples from the flash, ended by $FF. $4012, $4035 bits 0-6 and $4036 are the start in 64-byte steps,
+  low to high, from the flash's own start and not through the program banks. $4033 bit 7 plays, bit 4 the
+  first voice and bit 3 the second: one that's off starts, one that's playing goes on. $4014 bits 0 and 1
+  read which play. The first's rate is the DMC's ($4010), the second's $4032 + 1 cycles a sample. $4031
+  and $4038 set their levels.
+- $4033 bit 6 in place of bit 7 ($50 the first voice, $48 the second) plays a 4-bit form up to the bytes
+  00 00 FF, a nibble a sample, the high one first: IMA ADPCM with 12-bit levels, steps 0-56 of IMA's
+  table, and sizes 0-7 moving the step by -1, -1, -1, -1, 1, 2, 4 and 6. Each voice starts from level and
+  step 0. The programs' samples end within 4 of 0 that way. $4039 bits 4 and 3 stop the two voices.
 
 ## Mirroring
 
@@ -277,7 +317,9 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   plunger pulse on $4016 bit 0 (low for as long as it's pulled, then high for 5 reads), Select on bit
   1, and Start, both flippers, $4016's last bit 2 inverted and a changing bit on $4017 bits 0-4; the
   mahjong panel has 10 rows, the first selected by $4016 bit 0 and the next by bit 1 falling, each
-  row's first four keys on $4017 bits 1-4 with bit 1 low and its last four with it high.
+  row's first four keys on $4017 bits 1-4 with bit 1 low and its last four with it high. The game
+  draws its hand as 14 tiles 16 pixels apart from x 8, their letters at y 193-199 and the tiles at
+  y 202-224; the controller's mark goes by that.
   The changing bits come from a hash of the CPU cycle count, so a state replays them.
 - $410E-$410F read 16 extra input pins, 0 where MAME wires nothing. The pinball's nudge on pin 15;
   one casino set's buttons 3, 5 and 4 on pins 12, 14 and 15, low when pressed, its other pins high;
@@ -306,6 +348,9 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
     touch or the mouse (its button is the tip), scaled to that area so the pen lands under the
     pointer, and shows the LCD at the picture's foot while R is held.
 - $4114-$4115 and $411A-$411B are an RS-232 port, which MAME names but doesn't run and no set needs.
+- Five sets for motion controllers never start a sound channel and are silent, in MAME too. They write
+  $410F bits 0-3 and $4016 all the time they run, as if to a separate sound chip; none was dumped.
+  Another set leaves $4015 at 0 once a game starts and sends numbers out on $410E instead.
 - MAME's VT DMC fetches read 0, so its DMC is silent; arqNES fetches the bytes, and sets that play
   sampled music or voices sound where MAME's don't.
 
