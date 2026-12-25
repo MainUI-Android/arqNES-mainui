@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// MAME's VS. System, PlayChoice-10 and V.R. Technology OneBus sets: each set's chips, found by CRC
+// MAME's VS. System, PlayChoice-10, NES cabinet and V.R. Technology OneBus sets: each set's chips, found by CRC
 // among its archive's (and its parent's), put together as an NES 2.0 image
 
 struct ArcadePiece {
@@ -75,6 +75,77 @@ static void wireFlash(int wiring, uint8_t* to, const uint8_t* from, uint32_t siz
 		to[at + 1] = (uint8_t) (word >> 8);
 	}
 }
+
+// Boards that wire their ROMs' address and data lines out of order (after MAME's multigam.cpp): the ROM
+// address bit each CPU or PPU address bit reaches, and the ROM data bit each data bit comes from
+static uint32_t swapBits(uint32_t value, const uint8_t* from, int count) {
+	uint32_t out = value >> count << count;
+	for (int i = 0; i < count; i++) {
+		out |= ((value >> from[i]) & 1) << i;
+	}
+	return out;
+}
+
+static bool rewire(uint8_t* rom, uint32_t size, const uint8_t* address, int addressBits, const uint8_t* data) {
+	uint8_t* chip = malloc(size);
+	if (!chip) {
+		return false;
+	}
+	memcpy(chip, rom, size);
+	for (uint32_t i = 0; i < size; i++) {
+		uint8_t const value = chip[swapBits(i, address, addressBits)];
+		rom[i] = data ? (uint8_t) swapBits(value, data, 8) : value;
+	}
+	free(chip);
+	return true;
+}
+
+static bool unscramble(const char* set, uint8_t* prg, uint32_t prgSize, uint8_t* chr, uint32_t chrSize) {
+	if (!strcmp(set, "multigm2") || !strcmp(set, "multigm3")) {
+		// Each half of a PRG byte is kept as its nines' complement
+		for (uint32_t i = 0; i < prgSize; i++) {
+			prg[i] = (uint8_t) (((9 - prg[i]) & 0x0F) | ((9 - (prg[i] >> 4)) & 0x0F) << 4);
+		}
+	} else if (!strcmp(set, "multigmt")) {
+		static const uint8_t prgAddress[13] = { 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 11, 8 };
+		static const uint8_t chrAddress[17] = { 0, 2, 4, 6, 7, 5, 3, 1, 9, 8, 14, 13, 12, 10, 11, 16, 15 };
+		static const uint8_t chrData[8] = { 0, 6, 1, 5, 2, 3, 7, 4 };
+		return rewire(prg, prgSize, prgAddress, 13, NULL) && rewire(chr, chrSize, chrAddress, 17, chrData);
+	}
+	return true;
+}
+
+// Stands in for a protection chip nobody has dumped: 256 bytes of code its console's menu copies to $0701
+// and calls. Written for arqNES from what the calls need; nothing in it is the chip's
+static const uint8_t standIn[256] = {
+	// $0706: the answer to A, left at $0700
+	[0x05] = 0xA2, 0x02, 0xDD, 0x21, 0x07, 0xF0, 0x03, 0xCA, 0x10, 0xF8, 0xBD, 0x24, 0x07, 0x8D, 0x00, 0x07, 0x60,
+	// The three questions and answers: $410B (MMC1 mode, 128 KB), $201A (its 16 KB of patterns at $20000)
+	// and $412D
+	[0x20] = 0x2D, 0xD2, 0x77, 0xA2, 0x85, 0xCC,
+	// $072B and $0743: $4016 written and read. $072F: a command with no answer
+	[0x2A] = 0x8D, 0x16, 0x40, 0x60, 0x60,
+	[0x42] = 0xAD, 0x16, 0x40, 0x60,
+	// $07D9: the answer
+	[0xD8] = 0xAD, 0x00, 0x07, 0x60,
+};
+// The same for a chip on two boards' I2C bus, 60 bytes for $0106: writes of $2001 and $2000, reads of $4017
+// and $4016, writes of $2005, $2003 and $2006, and a wait. One console's flash has a copy of the chip's own
+// code past its menu's, laid out as the calls are
+static const uint8_t standIn70[256] = {
+	[0x00] = 0x8D, 0x01, 0x20, 0x60,
+	[0x0F] = 0x8D, 0x00, 0x20, 0x60,
+	[0x1C] = 0xAD, 0x17, 0x40, 0x60,
+	[0x20] = 0xAD, 0x16, 0x40, 0x60,
+	[0x24] = 0x8D, 0x05, 0x20, 0x60,
+	[0x28] = 0x8D, 0x03, 0x20, 0x60,
+	[0x2C] = 0x8D, 0x06, 0x20, 0x60,
+	[0x31] = 0x60,
+};
+static const struct ArcadeChip builtInChips[] = {
+	{ .crc = 0x2E947780, .data = standIn, .size = sizeof(standIn) },
+	{ .crc = 0xFFDFF46E, .data = standIn70, .size = sizeof(standIn70) },
+};
 
 #include "arcade-sets.inc"
 #include "vt-sets.inc"
@@ -181,6 +252,7 @@ uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name
 		const struct ArcadePiece* p = &pieces[set->first + i];
 		const struct ArcadeChip* chip = findChip(chips, count, p->crc);
 		chip = chip ? chip : findChip(parent, parentCount, p->crc);
+		chip = chip ? chip : findChip(builtInChips, sizeof(builtInChips) / sizeof(builtInChips[0]), p->crc);
 		chip = chip ? chip : otherSetChip(p->crc, set, setChips);
 		if (!chip || p->from + p->size > chip->size) {
 			free(image);
@@ -190,6 +262,13 @@ uint8_t* arcadeBuild(const struct ArcadeChip* chips, int count, const char* name
 			wireFlash(variant->flashWiring, image + 16 + p->to, chip->data + p->from, p->size);
 		} else {
 			memcpy(image + 16 + p->to, chip->data + p->from, p->size);
+		}
+	}
+	if (image && pieces == arcadePieces) {
+		uint32_t const prgSize = (set->header[4] | (set->header[9] & 15) << 8) * 0x4000u;
+		if (!unscramble(set->name, image + 16, prgSize, image + 16 + prgSize, set->size - prgSize)) {
+			free(image);
+			return NULL;
 		}
 	}
 	if (image) {

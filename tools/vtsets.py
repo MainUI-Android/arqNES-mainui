@@ -32,24 +32,25 @@ def variant(machine):
     # VT369 chips on one plain flash chip, with the opcode swap their chip switches on at reset, and
     # the port that drives the flash's lines past 32 MB (board/onebus.c vt369Bank()): 1 $4152 on A25,
     # 2 $411E on A25, 3 $41E6 on A25-A26; or a protection chip on its ports, 5 $4152-$4153, 6 $414A-$414B,
-    # 9 the serial ROM as 7 with an ILI9335 LCD on the GPIO pins, 10 as 6 with a 24C04 EEPROM on $4152-$4153
+    # 9 the serial ROM as 7 with an ILI9335 LCD on the GPIO pins, 10 as 6 with a 24C04 EEPROM on $4152-$4153,
+    # 12 the LCD of 9 and an I2C chip on $414B
     vt369 = re.fullmatch(r'vt36x(_swap|_altswap)?_(512kb|1mb|2mb|4mb|8mb|16mb|32mb)(_2banks_lexi(300)?|_4banks_red5mam|'
-        r'_tetrtin|_lxcap|_pixel|_otrail|_gtct885|_sdcard|_36pcase)?', machine)
+        r'_tetrtin|_lxcap|_pixel|_otrail|_gtct885|_sdcard|_36pcase|_nesvt270)?', machine)
     if vt369:
         swap = { 'VT369_SOC_INTROM_NOSWAP(': 'OPCODE_SWAP_NONE', 'VT369_SOC_INTROM_SWAP(': 'OPCODE_SWAP_5_6',
             'VT369_SOC_INTROM_ALTSWAP(': 'OPCODE_SWAP_1_4' }
         bank = { None: 0, '_sdcard': 0, '_4banks_red5mam': 3, '_tetrtin': 5, '_lxcap': 5, '_pixel': 6, '_otrail': 10,
-            '_gtct885': 7, '_36pcase': 9 }.get(vt369.group(3),
+            '_gtct885': 7, '_36pcase': 9, '_nesvt270': 12 }.get(vt369.group(3),
             2 if vt369.group(4) else 1)
         return next((0, False, s, 10, bank) for k, s in swap.items() if k in t)
     # The chips with $4FFx registers: a VT369's video without its internal ROM, swapping other opcode bits
-    # (4: port $4139's bit 1 on A24 under a 16 MB window; 8: a serial ROM on port $4139)
-    ffx = re.fullmatch(r'vt4ffx(_vibesswap|_gbox2020|_s10swap|_rsps300swap)?_(8mb|16mb|32mb|h12p1000)(_goretrop)?', machine)
+    # (4: port $4139's bit 1 on A24 under a 16 MB window; 8: a serial ROM on port $4139; 11: 8 with a 24C02)
+    ffx = re.fullmatch(r'vt4ffx(_vibesswap|_gbox2020|_s10swap|_rsps300swap)?_(1mb|8mb|16mb|32mb|h12p1000)(_goretrop|_rbbrite)?', machine)
     if ffx:
         swap = { 'VT4FFX_SOC_NOSWAP(': 'OPCODE_SWAP_NONE', 'VT4FFX_SOC_VIBESSWAP(': 'OPCODE_SWAP_4_5',
             'VT4FFX_SOC_GBOX2020(': 'OPCODE_SWAP_6_7_1_2', 'VT4FFX_SOC_S10SWAP(': 'OPCODE_SWAP_4_5_1_2',
             'VT4FFX_SOC_RSPS300SWAP(': 'OPCODE_SWAP_6_7' }
-        return next((0, False, s, 10, 4 if ffx.group(2) == 'h12p1000' else 8 if ffx.group(3) else 0) for k, s in swap.items() if k in t)
+        return next((0, False, s, 10, 4 if ffx.group(2) == 'h12p1000' else { '_goretrop': 8, '_rbbrite': 11 }.get(ffx.group(3), 0)) for k, s in swap.items() if k in t)
     # A VT369 MAME has as its own chip type, only storing $411C
     if machine == 'vt369_unk_16mb':
         return (0, False, 'OPCODE_SWAP_NONE', 10, 0)
@@ -91,6 +92,9 @@ for m in re.finditer(r'ROM_START\(\s*(\w+)\s*\)(.*?)ROM_END', src, re.S):
 # 8-pin chip its menu reads as the other's, the same routine for the same entries
 internals.update({ 'gtct885': 0xDA5850F0, 'rd5_240': 0xDA5850F0 })
 serials['rd5_240'] = serials['gtct885']
+# and those whose chip nobody has dumped: arcade.c's own stand-ins
+serials['nesvt270'] = serials['a6plus'] = 0xFFDFF46E
+serials['rbbrite'] = 0x2E947780
 sets = []
 # Sets with their own controls, by MAME's driver class: the wireless sensors, pinball, mahjong panel
 classes = { 'nes_vt_wldsoctv_state': 'ARCADE_SENSOR', 'nes_vt_waixing_alt_sporzpp_state': 'ARCADE_SENSOR',
@@ -121,6 +125,8 @@ for m in re.finditer(r'^CONS\(\s*[^,]+,\s*(\w+),\s*(\w+),\s*\w+,\s*(\w+),\s*(\w+
     if int(at, 16) != 0 or size % 0x4000:
         continue
     sub, pal, swap, console, lines = v
+    if name == 'a6plus':
+        lines = 12
     # MAME leaves the half of a VT32's 64 MB past the chip's addresses unreachable; $412C's lines reach it
     if console == 9 and lines == 1 and size == 0x4000000:
         lines = 7
@@ -131,8 +137,8 @@ for m in re.finditer(r'^CONS\(\s*[^,]+,\s*(\w+),\s*(\w+),\s*\w+,\s*(\w+),\s*(\w+
         'vt36x_gtct885_state', 'vt4ffx_goretrop_state'):
         continue
     # A serial ROM board needs the ROM's dump
-    serial = serials.get(name) if console == 10 and lines in (7, 8, 9) else None
-    if console == 10 and lines in (7, 8, 9) and serial is None:
+    serial = serials.get(name) if console == 10 and lines in (7, 8, 9, 11, 12) else None
+    if console == 10 and lines in (7, 8, 9, 11, 12) and serial is None:
         continue
     # The byte of the serial ROM's dump its reads start from
     start = int(re.search(r'set_read_start_byte\((\d+)\)', machineText(machine)).group(1)) if 'set_read_start_byte(' in machineText(machine) else 0
@@ -176,10 +182,13 @@ def romSize(size, unit):
     return (size.bit_length() - 1) << 2, 0xF
 for name, parent, crc, size, pal, sub, console, lines, introm, serial, ram, start, ram64 in sets:
     (prg, prgHigh), (chr_, chrHigh) = romSize(size, 0x4000), romSize(size, 0x2000)
-    # A VT32's 32 KB of work RAM (8 KB of CPU RAM and the extended palette among it) and 8 KB of CHR RAM
+    # CHR RAM past a VT42xx's 16 MB flash, where a menu has games that upload their patterns
+    past16 = name in ('g6_666', 'hhgc319', 'bl339')
+    # A VT32's 32 KB of work RAM (the extended palette among it) and 8 KB of CHR RAM
     vt32 = console == 9
+    # A PAL chip has the PAL clones' timing (NES 2.0's Dendy), not a PAL NES's
     h = [0x4E, 0x45, 0x53, 0x1A, prg, chr_, 0x00, 0x0B if console else 0x08, 0x01 | sub << 4,
-        prgHigh | chrHigh << 4, 0x09 if vt32 else 0x0B if ram64 else 0x07, 0x07 if vt32 or ram or lines == 8 else 0x00, 1 if pal else 0, console | lines << 4,
+        prgHigh | chrHigh << 4, 0x09 if vt32 else 0x0B if ram64 else 0x07, 0x07 if vt32 or ram or lines in (8, 12) or past16 else 0x00, 3 if pal else 0, console | lines << 4,
         0 if introm is None and serial is None else 1, 0x00]
     count = 2 + (introm is not None) + (serial is not None)
     misc = 0x1100 if serial is not None else 0 if introm is None else 0x1000

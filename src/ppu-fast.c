@@ -412,7 +412,11 @@ static inline void drawPixel(struct NES* nes, int x) {
 // shifters, the fetch, the shift, and every eighth dot the next tile into the shifters
 static inline void renderDot(struct NES* nes, int dot, bool visible, bool pre) {
 	struct Ppu* ppu = &nes->ppu;
-	if (dot >= 1 && dot <= 256) {
+	// Dot 0 does nothing here, and leaves OAMADDR for the pre-render line's dot 1 (ppuCopyOamRow)
+	if (!dot) {
+		return;
+	}
+	if (dot <= 256) {
 		if (visible) {
 			drawPixel(nes, dot - 1);
 		}
@@ -1095,6 +1099,7 @@ static inline void step(struct NES* nes) {
 			ppu->hit = false;
 			ppu->pendingHit = false;
 			ppu->overflow = ppu->overflowDelayed = false;
+			ppuCopyOamRow(nes);
 		}
 	} else if (line == vblankLine(nes) && dot == 1) {
 		if (!ppu->read2002) {
@@ -2135,7 +2140,7 @@ void fastRun(struct NES* nes, int dots) {
 				if (line < pre - 1 || (line == pre - 1 && dot < 340)) {
 					// Nothing happens in VBL until the line before pre-render ends, or an overclocked
 					// frame's held line does
-					int last = nes->overclockRepeat && !nes->overclockPostRender && line <= 242 ? 242 : pre - 1;
+					int last = nes->overclockRepeat && !nesExtraPostRender(nes) && line <= 242 ? 242 : pre - 1;
 					int left = (last - line) * 341 + 340 - dot;
 					if (left <= 0) {
 						step(nes);
@@ -2179,7 +2184,7 @@ void fastRun(struct NES* nes, int dots) {
 						continue;
 					}
 				}
-			} else if (line == 240 && dot < 340 && (!busWatched(nes) || (nes->overclockRepeat && nes->overclockPostRender))) {
+			} else if (line == 240 && dot < 340 && (!busWatched(nes) || (nes->overclockRepeat && nesExtraPostRender(nes)))) {
 				// The line after the picture (or an overclocked frame's held one): idle to its last dot
 				int n = 340 - dot;
 				n = dots < n ? dots : n;

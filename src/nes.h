@@ -316,6 +316,10 @@ struct Board {
 	bool blankAt2000;
 	// Writes to $4014 the board's own DMA takes (returning true) instead of the CPU's
 	bool (*spriteDma)(struct NES*, uint8_t page);
+	// Lines a board's own video timing has in vblank beyond the console's, run as an overclock's are
+	int blankLines;
+	// Writes to $4000-$401F a board without the 2A03 takes (returning true); NULL for none
+	bool (*soundWrite)(struct NES*, uint16_t address, uint8_t value);
 	// For a board watching every PPU address (not an MMC3's A12 filter) whose watch can't raise its IRQ:
 	// whether whole tiles may show it their fetches, in step()'s order, instead of dot by dot
 	bool (*tilesShowBus)(struct NES*);
@@ -379,6 +383,9 @@ struct Board {
 	uint8_t (*padLines)(struct NES*, int port, uint8_t pad);
 	// A text LCD's line, for boards with one; NULL for none
 	const char* (*text)(struct NES*);
+	// The start of each frame, for cabinets that time play and count coins: true when the board pulls
+	// the console's reset line. NULL for none.
+	bool (*frame)(struct NES*);
 };
 
 struct Cart {
@@ -405,6 +412,10 @@ struct Cart {
 	int diskSides;
 	uint32_t batterySize;
 	bool battery;
+	// The header says there is work RAM: an NES 2.0 one gives its size, an older one only a battery
+	bool wramStated;
+	// A dump known to be made for emulators, whose header can't say so
+	bool emulatorMade;
 	int mapper, submapper;
 	// An NES 2.0 header, or sizes and submapper from the list of fixed headers
 	bool nes2;
@@ -426,15 +437,18 @@ struct Cart {
 enum { MAX_CHEATS = 128 };
 
 // Controller ports and the Famicom expansion port (input.c)
-enum { DEVICE_PAD, DEVICE_ZAPPER, DEVICE_PADDLE, DEVICE_POWER_PAD, DEVICE_NONE };
+enum { DEVICE_PAD, DEVICE_ZAPPER, DEVICE_PADDLE, DEVICE_POWER_PAD, DEVICE_NONE, DEVICE_MOUSE };
 // The VT sets' own controls come in as expansions: wireless sensors, pinball, a mahjong panel, motion
 // sensors on the chip's extra inputs
 enum { EXPANSION_NONE, EXPANSION_HORI, EXPANSION_PADDLE, EXPANSION_MAT, EXPANSION_KEYBOARD, EXPANSION_VT_SENSOR,
 	EXPANSION_VT_PINBALL, EXPANSION_VT_MAHJONG, EXPANSION_VT_MOTION, EXPANSION_VT_BUTTONS, EXPANSION_VT_SWITCHES,
-	EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING };
+	EXPANSION_VT_KEYPAD, EXPANSION_VT_DRAWING, EXPANSION_SUBOR_KEYBOARD, EXPANSION_HYPER_SHOT, EXPANSION_PUNCHING_BAG,
+	EXPANSION_PARTY_TAP, EXPANSION_PACHINKO, EXPANSION_MAHJONG, EXPANSION_TABLET, EXPANSION_BIKE };
 
 // What the frontend plugged in and holds: players 3 and 4 (pads), the Zapper's aim (-1 off the
-// screen), the paddle's button, the Power Pad's 12 buttons
+// screen), the paddle's button, the Power Pad's 12 buttons. The Famicom's other devices hold theirs in
+// powerPad, as inputBits and inputLatch have them; the tablet's stylus is the Zapper's aim and trigger,
+// its bar the paddle's button; the pachinko dial is the paddle's knob.
 struct InputConfig {
 	uint8_t device[2];
 	bool fourScore;
@@ -528,7 +542,7 @@ struct NES {
 	bool prgWritable[16];
 	uint16_t readHooks;
 	// A VT09 or later one-chip NES: 4 KB of CPU RAM, $0800-$0FFF kept after the work RAM's 8 KB. A VT369
-	// reads its internal ROM at $1000-$1FFF, a copy kept 4 KB further on; a VT32 has 8 KB of RAM, its
+	// reads its internal ROM at $1000-$1FFF, a copy kept 4 KB further on; a hotel box has 8 KB of RAM, its
 	// $1000-$1FFF there too
 	bool ram4k, internalRom, ram8k;
 	// A board's frame signal on the NMI line at each vertical blank, whatever $2000 bit 7 says
@@ -571,6 +585,9 @@ struct NES {
 	int overclockTicks, overclockRepeat;
 	bool overclockHolding;
 	bool noSpriteLimit;
+	// Emulators' rules rather than a cartridge's, for games made to run on those (enum EmulatorRules), the
+	// frontend's setting
+	uint8_t emulatorRules;
 
 	RUN_POINTER(uint16_t* frameBuffer, frameBufferSlot);
 	bool frameDone;
@@ -620,8 +637,12 @@ bool cartLoad(struct NES*, const uint8_t* data, size_t size);
 void cartFree(struct NES*);
 
 // nes.c
-// Console RAM at power-on: all $FF; runs of two $00 bytes and two $FF; all $00
-enum PowerRam { POWER_RAM_FF, POWER_RAM_RUNS, POWER_RAM_00 };
+// Console RAM at power-on: $00 but for one $FF in every 256 bytes; all $FF; runs of two $00 bytes and
+// two $FF; all $00
+enum PowerRam { POWER_RAM_MOSTLY_00, POWER_RAM_FF, POWER_RAM_RUNS, POWER_RAM_00 };
+// Emulators' rules for the dumps known to need them; never; always
+enum EmulatorRules { EMULATOR_RULES_AUTO, EMULATOR_RULES_OFF, EMULATOR_RULES_ON };
+bool nesEmulatorRules(const struct NES*);
 // The output filters: the NES's 90 Hz high-pass and 14 kHz low-pass, or the Famicom's 37 Hz high-pass
 enum ConsoleSound { CONSOLE_SOUND_NES, CONSOLE_SOUND_FAMICOM };
 
@@ -674,19 +695,29 @@ void nesMapChr(struct NES*, uint16_t address, uint32_t size, int bank);
 void nesMapVram(struct NES*, uint16_t address, uint32_t size, int bank);
 void nesSetIrq(struct NES*, int source, bool on);
 
+// The extra lines: the overclock option's, and a board's own, which go in vblank and take the option's along
+static inline int nesExtraLines(const struct NES* nes) {
+	return nes->overclockLines + nes->board->blankLines;
+}
+
+static inline bool nesExtraPostRender(const struct NES* nes) {
+	return nes->overclockPostRender && !nes->board->blankLines;
+}
+
 // Where an overclocked frame's extra lines start. Their time is rounded to a whole number of the APU's
 // clocks, two CPU cycles each, so that the CPU comes out of it on the half it went in on.
 static inline void nesOverclockPoint(struct NES* nes, bool postRender) {
-	if (nes->overclockLines && nes->overclockPostRender == postRender && !nes->overclockHolding) {
+	int const lines = nesExtraLines(nes);
+	if (lines && nesExtraPostRender(nes) == postRender && !nes->overclockHolding) {
 		int const clock = 2 * nes->cpuPeriod * (nes->cpuFast ? 3 : 1);
-		nes->overclockTicks = (nes->overclockLines * 341 * nes->ppuPeriod + clock / 2) / clock * clock;
-		nes->overclockRepeat = nes->overclockLines;
+		nes->overclockTicks = (lines * 341 * nes->ppuPeriod + clock / 2) / clock * clock;
+		nes->overclockRepeat = lines;
 	}
 }
 
 // At the end of a line: whether the PPU goes through it again rather than on to the next
 static inline bool nesOverclockHold(struct NES* nes, int line) {
-	nes->overclockHolding = nes->overclockRepeat && line == (nes->overclockPostRender ? 240 : 242);
+	nes->overclockHolding = nes->overclockRepeat && line == (nesExtraPostRender(nes) ? 240 : 242);
 	if (nes->overclockHolding) {
 		nes->overclockRepeat--;
 	}
@@ -787,6 +818,7 @@ void fastRun(struct NES*, int dots);
 uint8_t fastReadRegister(struct NES*, uint16_t address);
 bool fastStatusAhead(struct NES*, uint8_t* out);
 int ppuHitHorizon(const struct NES*);
+void ppuCopyOamRow(struct NES*);
 bool fastOamWriteAhead(struct NES*, uint8_t value);
 void fastWriteRegister(struct NES*, uint16_t address, uint8_t value, uint8_t busBefore);
 uint8_t ppuBusRead(struct NES*, uint16_t address);

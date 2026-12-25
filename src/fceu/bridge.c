@@ -506,6 +506,8 @@ static struct {
 	uint32_t s;
 } exState[256];
 static int exCount;
+// Where the board's own begin, after what the cartridge holds
+static int exBoard;
 
 void ResetExState(void (*PreSave)(void), void (*PostSave)(void)) {
 	exCount = 0;
@@ -1153,6 +1155,11 @@ static void unload(void) {
 	if (!loaded) {
 		return;
 	}
+	// A board's registers are the file's statics, and few boards set them all at power-on: they'd start
+	// the next game, or this one switched off and on, as they were left
+	for (int i = exBoard; i < exCount; i++) {
+		memset(exState[i].v, 0, exState[i].s);
+	}
 	if (info.Close) {
 		info.Close();
 	}
@@ -1194,6 +1201,7 @@ static void power(struct NES* n) {
 	info.iNES2 = cart->nes2;
 	info.mapper = cart->mapper;
 	info.submapper = cart->submapper;
+	info.emulatorRules = nesEmulatorRules(n);
 	info.mirror = cart->mirroring == MIRROR_FOUR ? 2 : cart->mirroring == MIRROR_VERTICAL;
 	info.battery = cart->battery;
 	info.region = cart->region == REGION_PAL ? 1 : cart->region == REGION_DENDY ? 3 : 0;
@@ -1281,6 +1289,7 @@ static void power(struct NES* n) {
 		SetupCartMirroring(info.mirror, 0, NULL);
 	}
 
+	exBoard = exCount;
 	findInit(cart->mapper)(&info);
 	loaded = true;
 	if (info.Power) {

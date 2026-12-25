@@ -71,6 +71,10 @@ static const struct HeaderFix headerFixes[] = {
 	{ 0xeb190367,   19, 5,       DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, NOEXTRA },
 	// Namco's 1987 film tie-in, a side-scrolling action game: no expansion sound
 	{ 0xca69751b,   19, 2,       DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, NOEXTRA },
+	// Two translations of a Namco 175 game, headed as a Namco 163 (the original's header, and a newer
+	// one of the first translation, say 210.1)
+	{ 0x1696354c,  210, 1,       DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, NOEXTRA },
+	{ 0xd3f8b587,  210, 1,       DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, NOEXTRA },
 #include "fceu/ines-correct.h"
 };
 #undef PAL
@@ -118,6 +122,34 @@ static int knownJumper(uint32_t crc) {
 		}
 	}
 	return -1;
+}
+
+// NES 2.0 headers known to name the wrong board
+static void fixNes2Header(struct Cart* cart, uint32_t crc) {
+	// A hack on MMC3, under the header of the multicart board it doesn't start on; its author's other
+	// header says MMC3
+	if (crc == 0x5df2d028 && cart->mapper == 268) {
+		cart->mapper = 4;
+		cart->submapper = 0;
+	}
+	// Two games on MMC3 with 1 MB of PRG, under the header of the FK23C: they start by picking its PRG mode
+	// 7, which that board doesn't have
+	if ((crc == 0xc326a098 || crc == 0x80ca9faf) && cart->mapper == 176) {
+		cart->mapper = 4;
+		cart->submapper = 0;
+	}
+}
+
+// Dumps made for emulators. Three translations for Nanjing's board have the 32 KB banks its wiring swaps
+// already swapped, as emulators without that wiring need; their headers match the originals'
+static bool madeForEmulators(uint32_t crc) {
+	static const uint32_t dumps[] = { 0x4303ce52, 0x49f417f1, 0x63c41f82 };
+	for (size_t i = 0; i < sizeof(dumps) / sizeof(dumps[0]); i++) {
+		if (dumps[i] == crc) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static uint32_t ramSize(int shift) {
@@ -340,9 +372,10 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 		}
 		cart->vs = (h[7] & 3) == 1;
 		cart->playchoice = (h[7] & 3) == 2;
-		// Byte 13 is the VS. PPU and hardware, or an extended console's type
-		cart->vsPpu = (h[7] & 3) == 3 ? 0 : h[13] & 15;
-		cart->vsHardware = (h[7] & 3) == 3 ? 0 : h[13] >> 4;
+		// Byte 13 is a VS. System's PPU and hardware, or an extended console's type; a PlayChoice's means
+		// nothing
+		cart->vsPpu = cart->vs ? h[13] & 15 : 0;
+		cart->vsHardware = cart->vs ? h[13] >> 4 : 0;
 		switch (h[12] & 3) {
 		case 1:
 			cart->region = REGION_PAL;
@@ -424,10 +457,13 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 		return false;
 	}
 	uint32_t crc = dumpCrc(cart, data + offset, size > offset ? size - offset : 0);
-	if (!nes2) {
+	if (nes2) {
+		fixNes2Header(cart, crc);
+	} else {
 		fixHeader(cart, crc);
 	}
 	cart->jumper = knownJumper(crc);
+	cart->emulatorMade = madeForEmulators(crc);
 	// The CPU maps PRG in 4 KB pages and the PPU CHR in 1 KB ones, and reads and writes anywhere in a
 	// page: a NES 2.0 size that isn't whole pages (an exponent-multiplier size, or CHR RAM of 64 to 512
 	// bytes) gets its last page whole, padded as a short image is
@@ -438,9 +474,9 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 	cart->wramSize = (cart->wramSize + 0xFFF) & ~0xFFFu;
 	// A VT09, VT32 or VT369 one-chip NES (NES 2.0's extended console types 8-10) keeps its second 2 KB of
 	// CPU RAM after the work RAM's 8 KB; a VT369 its sound RAM, internal ROM, extended palette, OAM's
-	// second half and its sound CPU's RAM after that, and a board's EEPROM (byte 13's high nibble 10) last
+	// second half and its sound CPU's RAM after that, and a board's EEPROM (byte 13's high nibble 10 or 11) last
 	if (cart->mapper == 256 && nes2 && (h[7] & 3) == 3 && (h[13] & 0x0F) >= 8 && (h[13] & 0x0F) <= 10) {
-		uint32_t need = (h[13] & 0x0F) != 10 ? 0x3000 : h[13] >> 4 == 10 ? 0x8000 : 0x7000;
+		uint32_t need = (h[13] & 0x0F) != 10 ? 0x3000 : (h[13] >> 4 | 1) == 11 ? 0x8000 : 0x7000;
 		cart->wramSize = cart->wramSize < need ? need : cart->wramSize;
 	}
 	// Rainbow (682) keeps its 8 KB of FPGA RAM, which both the CPU and the PPU reach, after the work RAM
@@ -511,6 +547,7 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 	if (cart->vramSize) {
 		cart->vram = calloc(1, cart->vramSize);
 	}
+	cart->wramStated = cart->battery || (cart->nes2 && cart->wramSize);
 	if (cart->wramSize < 0x2000 && !nes2) {
 		cart->wramSize = 0x2000;
 	}
@@ -523,14 +560,15 @@ bool cartLoad(struct NES* nes, const uint8_t* data, size_t size) {
 		cartFree(nes);
 		return false;
 	}
-	// Battery RAM no game has written yet holds what static RAM powers up with: neither all 0s nor all
-	// 1s, but runs of each. Games check it and start a fresh save, and some of those checks pass by
-	// accident on a uniform fill: a blank-or-not test reads all 1s as a save, a plain sum reads all 0s
-	// as one. Alternating 128-byte blocks of $00 and $FF fail both kinds, as a real cold chip does.
+	// Battery RAM no game has written yet: mostly 0s with a few 1s, two $FF in every 256 bytes. Games
+	// check it and start a fresh save, and some of those checks pass by accident on a uniform fill: a
+	// blank-or-not test reads all 1s as a save, a plain sum reads all 0s as one. Others never set up all
+	// they keep here, and count on most of it being 0, or on some of it not being. What a real chip
+	// powers up with varies. Most sparse fills of this kind start every game; this is one of them.
 	if (cart->battery) {
 		uint32_t const n = cart->batterySize < cart->wramSize ? cart->batterySize : cart->wramSize;
 		for (uint32_t i = 0; i < n; i++) {
-			cart->wram[i] = i & 0x80 ? 0xFF : 0x00;
+			cart->wram[i] = (i & 0xFF) == 110 || (i & 0xFF) == 188 ? 0xFF : 0x00;
 		}
 	}
 

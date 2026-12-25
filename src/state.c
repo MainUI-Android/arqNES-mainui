@@ -189,6 +189,7 @@ bool nesSaveState(struct NES* nes, void* data, size_t size) {
 	LEAVE_OUT(dotPpu);
 	LEAVE_OUT(jumper);
 	LEAVE_OUT(powerRam);
+	LEAVE_OUT(emulatorRules);
 	LEAVE_OUT(consoleSound);
 	LEAVE_OUT(cheatPages);
 	LEAVE_OUT(overclockLines);
@@ -377,6 +378,10 @@ static bool machineChecked(struct NES* s) {
 	if (!s->board->read) {
 		s->readHooks &= s->vsShared ? 0xC0 : 0;
 	}
+	// The CPU RAM past 2 KB only for a cartridge with the work RAM that holds it
+	s->ram4k &= s->cart.wramSize >= 0x2800;
+	s->internalRom &= s->cart.wramSize >= 0x4000;
+	s->ram8k &= s->cart.wramSize >= 0x4000;
 	s->ppuReadHook &= s->board->ppuRead != NULL;
 	s->watchPpuBus &= s->board->ppuBus != NULL;
 	s->ppuEveryCycle = s->board->m2Rise != NULL;
@@ -425,6 +430,7 @@ static bool stateChecked(struct NES* nes, const uint8_t* in, size_t size, const 
 	s->fdsBios = nes->fdsBios;
 	s->jumper = nes->jumper;
 	s->powerRam = nes->powerRam;
+	s->emulatorRules = nes->emulatorRules;
 	s->consoleSound = nes->consoleSound;
 	memcpy(s->cheats, nes->cheats, sizeof(s->cheats));
 	s->cheatCount = nes->cheatCount;

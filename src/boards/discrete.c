@@ -38,9 +38,10 @@ static void screen(struct NES* nes, int page) {
 	nesSetMirroring(nes, page ? MIRROR_SCREEN_B : MIRROR_SCREEN_A);
 }
 
-// Color Dreams (11)
+// Color Dreams (11). Bits 2-3 drove the original boards' lockout pump; boards built without one wire
+// those latch outputs to PRG A17-A18 for 512 KB (banks wrap, so 128 KB games see only bits 0-1)
 static void syncColorDreams(struct NES* nes, struct Discrete* d) {
-	prg32(nes, d->value & 3);
+	prg32(nes, d->value & 15);
 	chr8(nes, d->value >> 4);
 }
 
@@ -669,7 +670,8 @@ static void discreteReset(struct NES* nes, bool hard) {
 	}
 	nesMapPrg(nes, 0x8000, 0x8000, 0);
 	chr8(nes, 0);
-	if (b->flags & WRAM || b->from < 0x8000) {
+	// Any of these may be built with work RAM at $6000, which only the header tells
+	if (b->flags & WRAM || b->from < 0x8000 || nes->cart.wramStated) {
 		wram8(nes);
 	}
 	// Multicarts start on their menu, in the last bank where it's 16 KB

@@ -32,6 +32,10 @@ desktops.
   parent beside it), with each board's PPU colors, protection chips, coins and DIP switches. A
   DualSystem's two boards run together, their screens side by side. The arqNES app opens these sets.
   In RetroArch, use the `arq_nes_arcade` core for them (see Building).
+- MAME's other NES-based arcade sets, the same way: the multigame cabinets, the FamicomBox and
+  FamicomStation, the store display units and the bootleg boards. L3 drops a coin, or presses a store
+  display's Game Select, and the DIP switches are in the options (the FamicomBox's switch 8 is
+  turned over, so that all off is its coin mode).
 - MAME's V.R. Technology VT02, VT03, VT09 and VT369 plug-and-play sets, the same way. The pinball's
   plunger is Down (hold, then let go) and its flippers B or Left and A or Right. The mahjong panel is
   on the keyboard with Game Focus on: tiles A-N on their letters, Kan left Ctrl, Pon left Alt, Chi
@@ -83,7 +87,7 @@ Up to 1.5, armNES also ran Watara Supervision and Gamate games. They're now in
 | R2 | Fast-forward while held |
 | L2 | Zapper fine aim: the further it's pulled, the slower the crosshair moves |
 | R3 | Zapper: centers the crosshair; with Zapper Motion, how the device is held becomes the middle |
-| L3 | On Disk System games, takes the disk out, then puts the next side in; VS. System service button; on controller 2, the Famicom's microphone; on Datach games, a barcode swipe |
+| L3 | On Disk System games, takes the disk out, then puts the next side in; VS. System service button; on the other arcade cabinets, a coin or the display's Game Select; on controller 2, the Famicom's microphone; on Datach games, a barcode swipe |
 | Left stick | The D-pad too, unless Left Stick as D-Pad is off |
 
 Plug in a Zapper, Taito paddle or Power Pad through the frontend's controller port types. With
@@ -93,12 +97,24 @@ and a touch screen aims and fires wherever it's touched. Zapper Motion (off by d
 device's motion on top of the right stick: turning it with the gyroscope or tilting it with the
 accelerometer, across the whole screen or for fine aim. Players 3 and 4 use the NES Four Score or
 the Famicom's adapter; the Famicom's expansion port also takes the paddle, the Power Pad and the
-Famicom keyboard.
+Famicom keyboard, and the devices that came with single games:
+
+| Device | Controls |
+| --- | --- |
+| Subor Keyboard, Mahjong Panel | Your keyboard, with Game Focus on (the panel's calls are Ctrl, Alt, Space, Shift and Z) |
+| Hyper Shot | B runs and A jumps, on controllers 1 and 2 |
+| Punching Bag | B and A jab, L and R hook, Up is a straight, Down the body, Left and Right move |
+| Party Tap | B, A and R on controllers 1 and 2, or keys 1 to 6 |
+| Pachinko Dial | R2, the right stick pushed right, or the mouse |
+| Drawing Tablet | A touch, the mouse with its button, or the D-pad with Y is the stylus; A or the right mouse button is the bar, which draws |
+| Motorcycle | Left and Right steer, A or R2 is the throttle (R with A for turbo), B brakes, L changes gear, Down lifts the wheel |
+
+A Mouse can go in either controller port: your mouse, or the D-pad or right stick with A and B.
 
 ## Options
 
 The menu shows only the options that do something for the game loaded: the VS. System category only
-for arcade games, Disk System Fast Loading only for disks, Cart Jumper only for carts that have one,
+for arcade games (the multigame cabinets and hotel boxes show just their DIP switches), Disk System Fast Loading only for disks, Cart Jumper only for carts that have one,
 the cart sound options only for carts with their own sound chip (and each voice's only for its chip),
 the Zapper options only with a
 Zapper plugged in (the motion ones only with Zapper Motion on), and the layer and channel switches
@@ -109,7 +125,8 @@ only with Layer Selection or Channel Selection on.
 | System | Region | Auto (from the header), NTSC, PAL, Dendy |
 | | PPU Accuracy (applies when a game is loaded) | Fast, Balanced, Exact |
 | | Overclock | Off, 2x, 3x or 4x between frames, 2x or 3x after the picture |
-| | Power-On RAM (applies when a game is loaded) | All $FF, Runs of $00 and $FF, All $00 (real consoles differ; a few games only start with one) |
+| | Power-On RAM (applies when a game is loaded) | Mostly $00, All $FF, Runs of $00 and $FF, All $00 (real consoles differ; a few games only start with some of these) |
+| | Emulator Compatibility (applies when a game is loaded) | Auto, Off, On (for translations and hacks made to run on emulators; Auto knows the games that need it) |
 | | Disk System Fast Loading | Off, On (up to 16 times as fast while the drive reads or writes) |
 | | Game Genie (restarts the console) | Off, On (the Game Genie from the system folder, between the console and the game) |
 | | Game on Top (restarts the console) | With a Pro Action Replay or Game Genie loaded as the game: None, or a game from the same folder (most recently played first, up to 126) |
@@ -134,7 +151,7 @@ only with Layer Selection or Channel Selection on.
 | | Allow Opposing Directions | Off, On |
 | | Left Stick as D-Pad | On, Off |
 | | 4 Players | Auto (from an NES 2.0 header), Off, Four Score, Famicom adapter |
-| | Famicom Expansion Port | Auto (from an NES 2.0 header), None, Paddle, Power Pad, Keyboard |
+| | Famicom Expansion Port | Auto (from an NES 2.0 header), None, Paddle, Power Pad, Keyboard, Subor Keyboard, Hyper Shot, Punching Bag, Party Tap, Pachinko Dial, Mahjong Panel, Drawing Tablet, Motorcycle |
 | Zapper | Zapper Input | Right stick (moves), Right stick (points), Light gun, Mouse; touch always aims and fires |
 | | Zapper Sensitivity | 100%, 25% to 300% |
 | | Zapper Stick Invert | Off, Horizontal, Vertical, Both |
@@ -398,7 +415,8 @@ Code taken from other projects, each under its own license (see License):
 - **emu2413** (Mitsutaka Okazaki, MIT) and **ares** (ares team, ISC): what the VRC7's and the karaoke
   board's FM synthesizer is made from, in Arqulators' `snd/opll`.
 - **MAME** (BSD-3-Clause): the VS. System and PlayChoice-10 sets' chip layouts, boards, PPUs and
-  controllers, read from its drivers by `tools/arcadesets.py` into `src/arcade-sets.inc`, and the
+  controllers, and the other NES-based arcade sets' chip layouts, read from its drivers by
+  `tools/arcadesets.py` into `src/arcade-sets.inc`, how those cabinets' boards behave, and the
   VT02, VT03, VT09 and VT369 sets and their controls, by `tools/vtsets.py` into `src/vt-sets.inc`.
 - **RetroArch** (MIT, public domain): libretro-common, the LZMA SDK and rcheevos, in Arqulators'
   `deps/`.

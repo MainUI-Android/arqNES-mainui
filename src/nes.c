@@ -179,6 +179,11 @@ bool nesLoad(struct NES* nes, const uint8_t* data, size_t size) {
 	return true;
 }
 
+// Whether this game gets emulators' rules: RAM that starts as all $00, and what a board leaves out for them
+bool nesEmulatorRules(const struct NES* nes) {
+	return nes->emulatorRules == EMULATOR_RULES_ON || (nes->emulatorRules == EMULATOR_RULES_AUTO && nes->cart.emulatorMade);
+}
+
 void nesReset(struct NES* nes, bool hard) {
 	resetMachine(nes, hard, true);
 }
@@ -200,10 +205,12 @@ static void resetMachine(struct NES* nes, bool hard, bool keepBoardSave) {
 		memcpy(battery, batteryRam, batterySize);
 	}
 	if (hard) {
-		// Power-on RAM, as the frontend picks it. Real RAM starts unknown, often in runs of $00 and $FF.
-		// The few games that read a byte before writing it differ in which they need
+		// Power-on RAM, as the frontend picks it. Real RAM starts unknown. A few games read a byte before
+		// writing it: most of those need a $00, and one a byte that isn't, $0011
+		int const fill = nesEmulatorRules(nes) ? POWER_RAM_00 : nes->powerRam;
 		for (size_t i = 0; i < sizeof(nes->ram); i++) {
-			nes->ram[i] = nes->powerRam == POWER_RAM_00 ? 0x00 : nes->powerRam == POWER_RAM_RUNS && !(i & 2) ? 0x00 : 0xFF;
+			bool const set = fill == POWER_RAM_FF || (fill == POWER_RAM_RUNS && i & 2) || (fill == POWER_RAM_MOSTLY_00 && (i & 0xFF) == 0x11);
+			nes->ram[i] = set ? 0xFF : 0x00;
 		}
 		memset(nes->boardState, 0, sizeof(nes->boardState));
 		memset(nes->prgPages, 0, sizeof(nes->prgPages));
@@ -262,6 +269,9 @@ static void resetMachine(struct NES* nes, bool hard, bool keepBoardSave) {
 }
 
 void nesRunFrame(struct NES* nes) {
+	if (__builtin_expect(nes->board->frame != NULL, 0) && nes->board->frame(nes)) {
+		nesReset(nes, false);
+	}
 	if (nes->cheatCount) {
 		nesCheatFrame(nes);
 	}

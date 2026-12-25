@@ -12,12 +12,14 @@ const struct Board* boardFind(const struct Cart* cart) {
 		// GTROM has only CHR RAM; with CHR ROM it's the number's older board
 		return cart->chrRam ? fceuFind(mapper) : &boardMmc1Parallel;
 	case 0:
-		return &boardNrom;
+		return cart->prgSize == 0xC000 ? &boardNrom368 : &boardNrom;
 	case 256:
 		return !cart->nes2 || (cart->header[7] & 3) != 3 ? &boardOneBus : (cart->header[13] & 0x0F) == 10 ? &boardVt369 :
 			(cart->header[13] & 0x0F) == 9 ? &boardVt32 : &boardOneBus;
 	case 20:
 		return &boardFds;
+	case CABINET_MAPPER:
+		return cabinetFind(submapper);
 	case NSF_MAPPER:
 		return &boardNsf;
 	case 122:

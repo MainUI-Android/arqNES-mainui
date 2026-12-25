@@ -10,8 +10,11 @@ taken from either.
 - One flash chip (1-32 MB) holds program and graphics. The CPU sees it in four 8 KB windows at
   $8000-$FFFF; the PPU fetches its pattern data from the same chip.
 - $0000-$07FF RAM (mirrored to $1FFF), $6000-$7FFF RAM.
-- VT09 and later (NES 2.0 extended console types 8-10): $0000-$0FFF RAM, mirrored to $1FFF. arqNES
+- VT09 and later but the VT32 (NES 2.0 extended console types 8-10): $0000-$0FFF RAM, mirrored to $1FFF. arqNES
   keeps the second 2 KB after the work RAM's 8 KB.
+- A PAL chip has the PAL clones' timing (the CPU at 1/15 of 26.6 MHz, vblank from line 291), as MAME
+  has it. With a PAL NES's, from line 241, a game that turns NMIs on before its picture is caught by one
+  already due and hangs in it.
 - $2000-$2007 are the usual PPU registers (mirrored every $20, not every 8); $2010-$201F are the
   SoC's own and don't touch the PPU's.
 
@@ -53,7 +56,10 @@ taken from either.
   lines 224-239 counted, for a second split. MAME stops it at a latch write and at line 224.
 - $410B bit 7 clocks it from PPU A12 (0) or horizontal sync (1). arqNES counts either at dot 0 of lines
   1-240, with rendering off too (the IRQ then stays off), and tells the CPU how long the IRQ stays
-  quiet, so a game waiting mid-frame takes it on its line. An MMC3 would also count the line before the
+  quiet, so a game waiting mid-frame takes it on its line. Once it has run out with rendering off, it
+  raises no IRQ until $4101-$4104 is written again. That is inferred: one menu starts its games with the
+  timer on, and one of them never masks IRQs and has no handler, while other games break if the IRQ
+  comes with rendering off. MAME raises it as soon as rendering is on. An MMC3 would also count the line before the
   picture; V.R. Technology's own demo splits cleanly without it, and some VT09 menus with it.
 
 ## VT03 graphics
@@ -73,6 +79,8 @@ taken from either.
 - arqNES draws a line again once the PPU has finished it, from the scroll and registers at its start;
   the PPU's own pass still makes the fetches and sprite 0 hits. On sprite 0's lines its fetches read
   the 16-colour and extended-bank tiles (through the read hook), or a title waiting on the hit hangs.
+  A 16-colour pixel of either counts by any of its four planes: a game waits for a hit from a sprite
+  drawn in the last two alone. MAME counts a sprite's first two.
 - 12-bit colours to RGB from NewRisingSun's measurements of the chip (as in MAME's VT03 palette).
 
 ## DMA
@@ -139,13 +147,22 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   13's high nibble (board/onebus.c vt369Bank()).
 - $410B bits 4-5 make $8000-$FFFF writes act as MMC1 (2) or UNROM (3), as a VT32's $411D does. MAME
   ignores them; every game one board's menu starts with them set is written for that mapper, and none of
-  the others is. MMC1 starts afresh as the mode is entered.
+  the others is. MMC1 starts afresh as the mode is entered. A VT32 and a VT42xx board's menus start
+  their UNROM games the same way. Only 3 counts on those and the VT09: programs written for them set
+  $410B to $E0 and go on using the MMC3 registers.
 - On the board with A24 on $410F bit 5, pattern banks past 16 MB ($4100 bit 3) are 8 KB of CHR RAM. Its
-  menu sets the bit for the games that upload their patterns, and for no others.
+  menu sets the bit for the games that upload their patterns, and for no others. So do the menus of
+  VT32 and VT42xx boards with a 16 MB flash.
 - One protection chip is bit-banged like I2C: a start, a command byte and an 8-bit parameter each with
   a ninth clock, a stop, 20 rising clocks in all; it then shifts out 256 minus the parameter with its
   nibbles swapped. A table read from one such chip is exactly that, and the games check the answer the
   same way.
+- Two boards have a chip at $70 on an I2C bus on port $414B (bit 7 SCL, bit 6 SDA). Their menus copy 60
+  bytes from its register $C1 on to $0106 and call them to write $2001, $2000, $2005, $2003 and $2006, to
+  read $4017 and $4016, and to wait. Nobody has dumped it; arqNES's stand-in is written from the calls.
+- $201E bit 4 alone leaves the NES's picture on; bits 0-3 choose the new modes. $2012-$2017 start as 4, 5,
+  6, 7, 0 and 2: a menu picks its 8 KB of patterns by $201A alone.
+- The sound CPU's opcode $B7 is LDA bank:absolute,Y (3 bytes), as $BF is with X.
 - A 24C04 EEPROM (512 bytes) on $4152 (bit 2 SCL, bit 3 SDA) and $4153 (bit 3 SDA in): device byte
   $A0 with bit 1 the address's bit 8, 16-byte page writes, sequential reads. It's the set's save, blank
   ($FF) at first; the game formats it and marks it with $AA $55 at $1FE. arqNES keeps it in work RAM
@@ -243,8 +260,8 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
   (a VS. hardware type of 4 would hold Start, and boot one set past its menu).
 - VT32 and VT42xx: the PPU at $2000-$2007 alone, no mirrors (a write to $2008 would turn NMIs off),
   and $4020-$5FFF read 0 where nothing answers.
-- VT32: $0000-$1FFF are 8 KB of RAM, not mirrored (in the work RAM after $6000-$7FFF's, at $2000 and
-  $3000 as the VT09's and VT369's).
+- VT32: 2 KB of RAM, mirrored to $1FFF as on the NES. MAME has 8 KB without mirrors, but NES games on
+  these boards write a flag at one address and wait on it at its mirror, and no VT32 program needs more.
 - VT32 opcodes are XORed with a key as they're fetched. $411E = $05 gives the next key $A1, $07 $7E,
   $00 and $C0 none; the key changes as a JMP, JMP () or BRK opcode is fetched (unscrambled). Reset
   clears it. $411E = $C0 also swaps the bits of pattern data read from the flash (to bits 3, 5, 6, 0,
@@ -288,6 +305,8 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 
 - $4106 bit 1 maps all four name tables to the page in bit 0 for reads only; writes still go to
   vertical (bit 0 clear) or horizontal mirroring.
+  In the MMC1 mode they go to the page: a game that uses the MMC1's one-page mirroring fills its
+  screen through it.
 
 ## RAM on the bus
 
@@ -348,8 +367,11 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
     touch or the mouse (its button is the tip), scaled to that area so the pen lands under the
     pointer, and shows the LCD at the picture's foot while R is held.
 - $4114-$4115 and $411A-$411B are an RS-232 port, which MAME names but doesn't run and no set needs.
-- Five sets for motion controllers never start a sound channel and are silent, in MAME too. They write
-  $410F bits 0-3 and $4016 all the time they run, as if to a separate sound chip; none was dumped.
+- Five sets for motion controllers never start a sound channel and are silent, in MAME too. They send
+  a separate chip their sound over $410F bits 0-3, a nibble at each edge of $4016 bit 2, which the
+  chip acknowledges. The flash has the sounds: 8-byte frames of 21 3-bit codes (bit 2 the sign), low
+  bits first, the last bit 0. The program that decodes them is the chip's own and wasn't dumped, and
+  no usual ADPCM's step table decodes them cleanly.
   Another set leaves $4015 at 0 once a game starts and sends numbers out on $410E instead.
 - MAME's VT DMC fetches read 0, so its DMC is silent; arqNES fetches the bytes, and sets that play
   sampled music or voices sound where MAME's don't.
@@ -359,7 +381,7 @@ From MAME's `nes_vt369_vtunknown_soc.cpp`, `ppu2c0x_vt.cpp`, `m6502_swap_op_d5_d
 - What that family's other switches change.
 - VT369: sets on banked or serial flash. Whatever the EEPROM board drives with $4153 writes (sound,
   MAME guesses).
-- Sets that need a chip's contents nobody has dumped: an 8-pin chip a menu calls into (MAME's stand-in
-  doesn't fit it), an I2C chip at $70 whose 60 bytes the menu copies to RAM and runs, the program a
-  sound board's MCU sends at boot through a port handshake. One dump has a stuck address line (each
-  even byte repeats the odd one).
+- Dumps that lack part of their flash: one has a stuck address line (each even byte repeats the odd
+  one), and one is 32 MB of a console whose menu starts games in 94 different megabytes, through a
+  wireless pad's receiver on $414A-$414B.
+- One console's SD card slot: its built-in games run without it.

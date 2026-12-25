@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Magnominus
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
-#include "board.h"
+#include "mmc1.h"
 
 // The first boards: NROM, the discrete latches UxROM, CNROM and AxROM, and MMC1.
 
@@ -17,6 +17,20 @@ static void nromReset(struct NES* nes, bool hard) {
 }
 
 const struct Board boardNrom = { .name = "NROM", .reset = nromReset };
+
+// NROM-368: 46 KB at $4800-$FFFF. The image has 48 KB, whose first 2 KB nothing reaches
+static uint8_t nrom368Read(struct NES* nes, uint16_t address) {
+	return address >= 0x4800 ? nes->cart.prg[address - 0x4000] : nes->cpu.openBus;
+}
+
+static void nrom368Reset(struct NES* nes, bool hard) {
+	for (int page = 5; page < 16; page++) {
+		nesMapPrg(nes, page << 12, 0x1000, page - 4);
+	}
+	nes->readHooks |= 1 << 4;
+}
+
+const struct Board boardNrom368 = { .name = "NROM-368", .reset = nrom368Reset, .read = nrom368Read };
 
 // UxROM (2): 16 KB at $8000, the last bank fixed at $C000
 struct Latch {
@@ -99,12 +113,6 @@ const struct Board boardAxrom = {
 // bank bit 4; the work RAM bank comes from bits 2-3 on SXROM, bit 3 on SOROM and bit 4 on SZROM
 // (16 KB of RAM with CHR ROM). On those two the battery keeps only the second chip, which the bit
 // set selects; it's kept first here, as the half saved.
-struct Mmc1 {
-	uint8_t shift, count;
-	uint8_t control, chr0, chr1, prg;
-	uint64_t lastWrite;
-};
-
 static void mmc1Sync(struct NES* nes) {
 	struct Mmc1* m = STATE(Mmc1);
 	static const enum Mirroring mirrors[4] = { MIRROR_SCREEN_A, MIRROR_SCREEN_B, MIRROR_VERTICAL, MIRROR_HORIZONTAL };
@@ -148,46 +156,35 @@ static void mmc1Sync(struct NES* nes) {
 	}
 }
 
-static void mmc1Write(struct NES* nes, uint16_t address, uint8_t value) {
-	struct Mmc1* m = STATE(Mmc1);
-	if (address < 0x8000) {
-		return;
-	}
+bool mmc1Take(struct NES* nes, struct Mmc1* m, uint16_t address, uint8_t value) {
 	// The second write of a read-modify-write lands on the next cycle and is ignored
 	uint64_t now = nes->cpu.cycles;
 	bool consecutive = now == m->lastWrite + 1;
 	m->lastWrite = now;
 	if (consecutive) {
-		return;
+		return false;
 	}
 	if (value & 0x80) {
 		m->shift = 0;
 		m->count = 0;
 		m->control |= 0x0C;
-		mmc1Sync(nes);
-		return;
+		return true;
 	}
 	m->shift |= (value & 1) << m->count;
 	if (++m->count < 5) {
-		return;
+		return false;
 	}
-	switch ((address >> 13) & 3) {
-	case 0:
-		m->control = m->shift;
-		break;
-	case 1:
-		m->chr0 = m->shift;
-		break;
-	case 2:
-		m->chr1 = m->shift;
-		break;
-	case 3:
-		m->prg = m->shift;
-		break;
-	}
+	uint8_t* regs[4] = { &m->control, &m->chr0, &m->chr1, &m->prg };
+	*regs[(address >> 13) & 3] = m->shift;
 	m->shift = 0;
 	m->count = 0;
-	mmc1Sync(nes);
+	return true;
+}
+
+static void mmc1Write(struct NES* nes, uint16_t address, uint8_t value) {
+	if (address >= 0x8000 && mmc1Take(nes, STATE(Mmc1), address, value)) {
+		mmc1Sync(nes);
+	}
 }
 
 static void mmc1Reset(struct NES* nes, bool hard) {
