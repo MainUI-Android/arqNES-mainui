@@ -26,8 +26,9 @@ desktops.
   including unlicensed boards and multicarts. Carts with solder pads or DIP switches that pick their
   menu or language get the Cart Jumper option.
 - Famicom Disk System games (`.fds`), with `disksys.rom` in the frontend's system folder. The core
-  turns to the side the BIOS asks for; L3 takes the disk out and puts the next side in, as does the
-  frontend's disc menu.
+  changes sides by itself, taking the disk out and putting the next side in for a game that waits for
+  that. For a game it misses, or with Disk Side Changes on Manual, L3 takes the disk out and then puts the next
+  side in, as does the frontend's disc menu.
 - VS. System and PlayChoice-10 arcade games, from MAME's `.zip` or `.7z` sets (a clone finds its
   parent beside it), with each board's PPU colors, protection chips, coins and DIP switches. A
   DualSystem's two boards run together, their screens side by side. The arqNES app opens these sets.
@@ -84,10 +85,10 @@ Up to 1.5, armNES also ran Watara Supervision and Gamate games. They're now in
 | X, Y | Turbo A, turbo B, once every Turbo Button Period |
 | R | Zapper trigger, when it aims with the right stick |
 | L | Zapper trigger off the screen, when it aims with the right stick |
-| R2 | Fast-forward while held |
+| R2 | Fast-forward while held, unless a device below uses it |
 | L2 | Zapper fine aim: the further it's pulled, the slower the crosshair moves |
 | R3 | Zapper: centers the crosshair; with Zapper Motion, how the device is held becomes the middle |
-| L3 | On Disk System games, takes the disk out, then puts the next side in; VS. System service button; on the other arcade cabinets, a coin or the display's Game Select; on controller 2, the Famicom's microphone; on Datach games, a barcode swipe |
+| L3 | On Disk System games, takes the disk out, then puts the next side in; VS. System service button; on the other arcade cabinets, a coin or the display's Game Select; on controller 2, the Famicom's microphone; on Datach games and with a Barcode Battler, a barcode swipe (the codes in `datach.txt` in the system folder, one to a line, or random ones) |
 | Left stick | The D-pad too, unless Left Stick as D-Pad is off |
 
 Plug in a Zapper, Taito paddle or Power Pad through the frontend's controller port types. With
@@ -108,13 +109,23 @@ Famicom keyboard, and the devices that came with single games:
 | Pachinko Dial | R2, the right stick pushed right, or the mouse |
 | Drawing Tablet | A touch, the mouse with its button, or the D-pad with Y is the stylus; A or the right mouse button is the bar, which draws |
 | Motorcycle | Left and Right steer, A or R2 is the throttle (R with A for turbo), B brakes, L changes gear, Down lifts the wheel |
+| Barcode Battler | L3 swipes a barcode |
 
-A Mouse can go in either controller port: your mouse, or the D-pad or right stick with A and B.
+A Mouse or Subor Mouse can go in either controller port: your mouse, or the D-pad or right stick with A
+and B. On Auto, a game made for a mouse in the first port has the controller there until you move or click
+your mouse, and gets it back when you press a button. Some look for a mouse only as they start: move
+it, then restart the game. The ports also take:
+
+| Device | Controls |
+| --- | --- |
+| RacerMate Bike | R2 or A pedals; Start is F1, Select F2 (display), Y F3 (set), B reset, Up and Down + and -. For two riders, put a bike in port 2 as well and set Race Against to 2nd CompuTrainer in the F3 menu |
+| U-Force (port 1) | A hand at each sensor: L, Up, Left and Down the left column, R, A and B the right, X or L2 the top one, R2 the bottom one |
+| Miracle Piano (port 1) | A MIDI keyboard set as the frontend's MIDI input, or your computer's: Z to M and Q to P two octaves and more, space the pedal, F1 to F8 the piano's buttons. The piano's own sound goes to the frontend's MIDI output. Controller 1 stands in for the game's controller in port 2 |
 
 ## Options
 
 The menu shows only the options that do something for the game loaded: the VS. System category only
-for arcade games (the multigame cabinets and hotel boxes show just their DIP switches), Disk System Fast Loading only for disks, Cart Jumper only for carts that have one,
+for arcade games (the multigame cabinets and hotel boxes show just their DIP switches), Disk System Fast Loading only for disks, Disk Side Changes only for those with more than one side, Cart Jumper only for carts that have one,
 the cart sound options only for carts with their own sound chip (and each voice's only for its chip),
 the Zapper options only with a
 Zapper plugged in (the motion ones only with Zapper Motion on), and the layer and channel switches
@@ -128,6 +139,7 @@ only with Layer Selection or Channel Selection on.
 | | Power-On RAM (applies when a game is loaded) | Mostly $00, All $FF, Runs of $00 and $FF, All $00 (real consoles differ; a few games only start with some of these) |
 | | Emulator Compatibility (applies when a game is loaded) | Auto, Off, On (for translations and hacks made to run on emulators; Auto knows the games that need it) |
 | | Disk System Fast Loading | Off, On (up to 16 times as fast while the drive reads or writes) |
+| | Disk Side Changes | Auto (turns the disk over when the game asks), Manual (L3, as on the console) |
 | | Game Genie (restarts the console) | Off, On (the Game Genie from the system folder, between the console and the game) |
 | | Game on Top (restarts the console) | With a Pro Action Replay or Game Genie loaded as the game: None, or a game from the same folder (most recently played first, up to 126) |
 | | Cheat Code 1 to 5 (restarts the console) | With the Game Genie option, or a cheat cartridge and a game on top: None, or one of RetroArch's cheats for the game that fits the cartridge (up to 126), kept for each game |
@@ -151,7 +163,7 @@ only with Layer Selection or Channel Selection on.
 | | Allow Opposing Directions | Off, On |
 | | Left Stick as D-Pad | On, Off |
 | | 4 Players | Auto (from an NES 2.0 header), Off, Four Score, Famicom adapter |
-| | Famicom Expansion Port | Auto (from an NES 2.0 header), None, Paddle, Power Pad, Keyboard, Subor Keyboard, Hyper Shot, Punching Bag, Party Tap, Pachinko Dial, Mahjong Panel, Drawing Tablet, Motorcycle |
+| | Famicom Expansion Port | Auto (from an NES 2.0 header), None, Paddle, Power Pad, Keyboard, Subor Keyboard, Hyper Shot, Punching Bag, Party Tap, Pachinko Dial, Mahjong Panel, Drawing Tablet, Motorcycle, Barcode Battler |
 | Zapper | Zapper Input | Right stick (moves), Right stick (points), Light gun, Mouse; touch always aims and fires |
 | | Zapper Sensitivity | 100%, 25% to 300% |
 | | Zapper Stick Invert | Off, Horizontal, Vertical, Both |
