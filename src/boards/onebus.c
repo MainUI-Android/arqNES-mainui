@@ -1086,7 +1086,8 @@ static void vt369Write(struct NES* nes, uint16_t address, uint8_t value) {
 		vtSoundWake(&s->sound);
 		nes->cart.wram[0x2800 | (address & 0x7FF)] = value;
 	} else if (address >= 0x410C && address <= 0x41FF) {
-		if (address == 0x4162 || (address == 0x4152 && s->bank == 1) || (address == 0x411E && s->bank == 2) ||
+		// The sound CPU's flash follows $4160-$4161 and the top lines, so it catches up before they change
+		if (address == 0x4160 || address == 0x4161 || address == 0x4162 || (address == 0x4152 && s->bank == 1) || (address == 0x411E && s->bank == 2) ||
 			(address == 0x41E6 && s->bank == 3) || ((address == 0x4138 || address == 0x4139) && s->bank == 4) ||
 			(address == 0x410F && s->bank == 5)) {
 			nesBoardSync(nes);
@@ -1935,7 +1936,8 @@ static bool onebusLoaded(struct NES* nes, const uint8_t* extra) {
 	OB->text.address &= 0x7F;
 	for (int i = 0; i < 2; i++) {
 		OB->pcm[i].address &= 0x1FFFFFFF;
-		OB->pcm[i].wait = OB->pcm[i].wait ? OB->pcm[i].wait : 1;
+		// Only for a voice that plays: a state loaded saves back the same, as netplay's checks need
+		OB->pcm[i].wait = OB->pcm[i].playing && !OB->pcm[i].wait ? 1 : OB->pcm[i].wait;
 		OB->adpcm[i].level = OB->adpcm[i].level > 2047 ? 2047 : OB->adpcm[i].level < -2048 ? -2048 : OB->adpcm[i].level;
 		OB->adpcm[i].step = OB->adpcm[i].step <= ADPCM_LAST ? OB->adpcm[i].step : ADPCM_LAST;
 	}
