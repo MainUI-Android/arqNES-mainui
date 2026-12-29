@@ -31,7 +31,8 @@ desktops.
   side in, as does the frontend's disc menu.
 - VS. System and PlayChoice-10 arcade games, from MAME's `.zip` or `.7z` sets (a clone finds its
   parent beside it), with each board's PPU colors, protection chips, coins and DIP switches. A
-  DualSystem's two boards run together, their screens side by side. The arqNES app opens these sets.
+  DualSystem's two boards run together, their screens side by side (one with light guns has the aim go
+  across both). The arqNES app opens these sets.
   In RetroArch, use the `arq_nes_arcade` core for them (see Building).
 - MAME's other NES-based arcade sets, the same way: the multigame cabinets, the FamicomBox and
   FamicomStation, the store display units and the bootleg boards. L3 drops a coin, or presses a store
@@ -111,6 +112,9 @@ Famicom keyboard, and the devices that came with single games:
 | Motorcycle | Left and Right steer, A or R2 is the throttle (R with A for turbo), B brakes, L changes gear, Down lifts the wheel |
 | Barcode Battler | L3 swipes a barcode |
 
+Some learning computer cartridges start their typing programs when they find a keyboard, as Auto gives
+them, and a game for the controller when they don't: set the port to None for that.
+
 A Mouse or Subor Mouse can go in either controller port: your mouse, or the D-pad or right stick with A
 and B. On Auto, a game made for a mouse in the first port has the controller there until you move or click
 your mouse, and gets it back when you press a button. Some look for a mouse only as they start: move
@@ -138,6 +142,7 @@ only with Layer Selection or Channel Selection on.
 | | Overclock | Off, 2x, 3x or 4x between frames, 2x or 3x after the picture |
 | | Power-On RAM (applies when a game is loaded) | Mostly $00, All $FF, Runs of $00 and $FF, All $00 (real consoles differ; a few games only start with some of these) |
 | | Emulator Compatibility (applies when a game is loaded) | Auto, Off, On (for translations and hacks made to run on emulators; Auto knows the games that need it) |
+| | Power-On Alignment (applies when a game is loaded) | Standard, Alternate (how the PPU's clock lines up with the CPU's on an NTSC console; clears a line that a few games draw wrong now and then, but can bring one out in others) |
 | | Disk System Fast Loading | Off, On (up to 16 times as fast while the drive reads or writes) |
 | | Disk Side Changes | Auto (turns the disk over when the game asks), Manual (L3, as on the console) |
 | | Game Genie (restarts the console) | Off, On (the Game Genie from the system folder, between the console and the game) |

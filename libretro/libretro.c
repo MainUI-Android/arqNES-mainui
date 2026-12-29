@@ -9,6 +9,7 @@
 #include "genie.h"
 #include "composite.h"
 #include "options.h"
+#include "stickdpad.h"
 #include "migrate.h"
 #include "arcade.h"
 
@@ -594,6 +595,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The cart's solder pads or DIP switches, which pick its menu, games, language or timing. Auto uses "
 		"the setting known for the dump. Changing it restarts the console.",
 		NULL, "media", { { "Auto", NULL }, { "0", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { "4", NULL }, { "5", NULL }, { "6", NULL }, { "7", NULL }, { "8", NULL }, { "9", NULL }, { "10", NULL }, { "11", NULL }, { "12", NULL }, { "13", NULL }, { "14", NULL }, { "15", NULL }, { "16", NULL }, { "17", NULL }, { "18", NULL }, { "19", NULL }, { "20", NULL }, { "21", NULL }, { "22", NULL }, { "23", NULL }, { NULL, NULL } }, "Auto" },
+	{ "arq_nes_power_alignment", "Power-On Alignment", NULL,
+		"How the PPU's clock lines up with the CPU's when an NTSC console is switched on, which differs from one "
+		"power-on to the next. With Standard a few games now and then draw one line wrong, as they do on a console; "
+		"Alternate clears it in some of them, and can bring it out in others. Takes effect when a game is loaded; a state keeps the "
+		"alignment it was saved with. In netplay, both sides need the same.",
+		NULL, "advanced", { { "Standard", NULL }, { "Alternate", NULL }, { NULL, NULL } }, "Standard" },
 	{ "arq_nes_layer_selection", "Layer Selection", NULL,
 		"Shows switches below that hide the background or sprites, to see one on its own: for ripping "
 		"graphics or a closer look. Only the picture changes; the game plays on the same, so netplay, "
@@ -654,7 +661,7 @@ static struct retro_core_option_v2_category categories[] = {
 	{ "input", "Input", "Extra players, the expansion port, turbo and the D-pad." },
 	{ "input_guns", "Input: Light Guns and Mice", "How the Zapper aims: the stick, a light gun, the mouse or the device's motion. Shown when a Zapper is plugged in." },
 	{ "media", "Media and Saves", "The Disk System's loading, cheat cartridges, and a cart's jumpers." },
-	{ "advanced", "Advanced", "Switches to hide picture layers and mute sound channels, for ripping graphics and music." },
+	{ "advanced", "Advanced", "How the console's clocks line up at power-on, and switches to hide picture layers and mute sound channels, for ripping graphics and music." },
 	{ NULL, NULL, NULL },
 };
 
@@ -835,10 +842,6 @@ static bool loadCustomPalette(void) {
 	}
 	return false;
 }
-
-static const uint16_t vsPalettes[5][64] = {
-#include "vs-palettes.inc"
-};
 
 // A VT03's 12-bit colours: phase (hue), luma and chroma nibbles decoded as NewRisingSun's measurements
 // of the chip have it, including the wrap-around of luma and chroma combinations past the signal's range
@@ -1406,10 +1409,9 @@ static uint8_t readPad(unsigned port) {
 			pad |= 0x02;
 		}
 	}
+	// (libretro numbers the four directions as the pad's bits are)
 	if (leftStickDpad) {
-		int x = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
-		int y = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
-		pad |= (y < -0x4000 ? 0x10 : 0) | (y > 0x4000 ? 0x20 : 0) | (x < -0x4000 ? 0x40 : 0) | (x > 0x4000 ? 0x80 : 0);
+		pad |= (uint8_t) stickDpadHeld(input_state_cb, port);
 	}
 	// A pad can't press opposite directions at once
 	if (!allowOpposing) {
@@ -1537,9 +1539,15 @@ static int panStep(int push, int speed) {
 	return push < 0 ? -step : step;
 }
 
+// The screens side by side in the picture, which the aim goes across: a DualSystem's two, or one
+static int aimScreens(void) {
+	return nes.dual && screens == SCREENS_BOTH && nes.cart.vsHardware != 6 ? 2 : 1;
+}
+
 // Aim from the mouse, the stick or the device's motion: false for the light gun
 static bool aimCrosshair(unsigned port, bool* trigger, bool* away) {
-	int left = cropHorizontal << 8, right = (NES_WIDTH - 1 - cropHorizontal) << 8;
+	int const width = NES_WIDTH - 2 * cropHorizontal;
+	int left = cropHorizontal << 8, right = (cropHorizontal + aimScreens() * width - 1) << 8;
 	int top = cropVertical << 8, bottom = (NES_HEIGHT - 1 - cropVertical) << 8;
 	int fine = fineAim(), speed = zapperSpeed * fine;
 	switch (zapperAim) {
@@ -1595,7 +1603,7 @@ static bool aimCrosshair(unsigned port, bool* trigger, bool* away) {
 		return false;
 	}
 	if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3)) {
-		crossX = (left + right) / 2;
+		crossX = left + (width - 1) * 128;
 		crossY = (top + bottom) / 2;
 	}
 	crossX = crossX < left ? left : crossX > right ? right : crossX;
@@ -1603,16 +1611,17 @@ static bool aimCrosshair(unsigned port, bool* trigger, bool* away) {
 	return true;
 }
 
-// The crosshair, each of its pixels the inverse of the picture's under it (as melonDS draws its cursor)
-static void drawCrosshair(int scale) {
-	int cx = crossX >> 8, cy = crossY >> 8;
+// The crosshair, each of its pixels the inverse of the picture's under it (as melonDS draws its cursor),
+// on a picture of that size, from left and top of the console's
+static void drawCrosshair(int width, int height, int left, int top, int scale) {
+	int cx = (crossX >> 8) - left, cy = (crossY >> 8) - top;
 	for (int d = -4; d <= 4; d++) {
 		int points[2][2] = { { cx + d, cy }, { cx, cy + d } };
 		for (int i = d ? 0 : 1; i < 2; i++) {
 			int x = points[i][0], y = points[i][1];
-			if (x >= 0 && x < NES_WIDTH && y >= 0 && y < NES_HEIGHT) {
+			if (x >= 0 && x < width && y >= 0 && y < height) {
 				for (int s = 0; s < scale; s++) {
-					video[(y * NES_WIDTH + x) * scale + s] ^= 0xFFFF;
+					video[(y * width + x) * scale + s] ^= 0xFFFF;
 				}
 			}
 		}
@@ -2021,7 +2030,7 @@ static void readDevices(void) {
 			uint8_t pad = readPad(port + 2);
 			bool held = pad & 0x04;
 			coinFrames[port + 2] = held ? coinFrames[port + 2] + 1 : 0;
-			sub.input.device[port] = DEVICE_PAD;
+			sub.input.device[port] = !port && in->device[0] == DEVICE_ZAPPER ? DEVICE_ZAPPER : DEVICE_PAD;
 			sub.input.vsCoin[port] = held && coinFrames[port + 2] <= 4;
 			sub.pads[port] = (pad & ~0x0C) | (pad & 0x08) >> 1;
 			sub.input.vsService = input_state_cb(2, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
@@ -2063,7 +2072,8 @@ static void readDevices(void) {
 				touchFrames = 30;
 				in->zapperTrigger = true;
 			}
-			int width = NES_WIDTH - 2 * cropHorizontal, height = NES_HEIGHT - 2 * cropVertical;
+			int const one = NES_WIDTH - 2 * cropHorizontal;
+			int width = aimScreens() * one, height = NES_HEIGHT - 2 * cropVertical;
 			if (touchFrames) {
 				touchFrames--;
 				crossShown = false;
@@ -2075,6 +2085,20 @@ static void readDevices(void) {
 			} else {
 				in->zapperX = away ? -1 : (int16_t) (cropHorizontal + (x + 0x7FFF) * width / 0xFFFF);
 				in->zapperY = away ? -1 : (int16_t) (cropVertical + (y + 0x7FFF) * height / 0xFFFF);
+			}
+			if (nes.dual) {
+				// Each board has its gun, and the aim is that of the board whose screen it's on
+				bool const beside = width > one && (crossShown ? crossX >> 8 : in->zapperX) >= cropHorizontal + one;
+				struct InputConfig* const other = &sub.input;
+				other->zapperX = other->zapperY = -1;
+				other->zapperTrigger = false;
+				if (beside || (screens == SCREENS_SECOND && nes.cart.vsHardware != 6)) {
+					other->zapperX = away ? -1 : (int16_t) (in->zapperX - (beside ? one : 0));
+					other->zapperY = in->zapperY;
+					other->zapperTrigger = in->zapperTrigger;
+					in->zapperX = in->zapperY = -1;
+					in->zapperTrigger = false;
+				}
 			}
 			break;
 		}
@@ -2336,6 +2360,9 @@ static void runDual(void) {
 				width * sizeof(uint16_t));
 		}
 	}
+	if (crossShown) {
+		drawCrosshair(width / scale * count, height, cropHorizontal, cropVertical, scale);
+	}
 	video_cb(video, width * count, height, width * count * sizeof(uint16_t));
 	size_t samples = nes.audioCount < sub.audioCount ? nes.audioCount : sub.audioCount;
 	for (size_t i = 0; i < samples; i++) {
@@ -2437,7 +2464,7 @@ void retro_run(void) {
 		convertPicture(video, nes.frameBuffer, NES_WIDTH * NES_HEIGHT);
 	}
 	if (crossShown) {
-		drawCrosshair(scale);
+		drawCrosshair(NES_WIDTH, NES_HEIGHT, 0, 0, scale);
 	}
 	// A handheld's text LCD, shown while R is held
 	const char* text = nes.board->text ? nes.board->text(&nes) : NULL;
@@ -2990,15 +3017,6 @@ static bool regionsShare(const char* a, const char* b) {
 	return false;
 }
 
-static int hexDigits(const char* s, size_t length) {
-	for (size_t i = 0; i < length; i++) {
-		if (!isxdigit((unsigned char) s[i])) {
-			return -1;
-		}
-	}
-	return (int) length;
-}
-
 // A cheat's codes as the cartridge takes them; the count, or -1 if one doesn't fit or there are too many
 static int cartCodesOf(const char* text, struct Cheat* out) {
 	int count = 0;
@@ -3006,20 +3024,7 @@ static int cartCodesOf(const char* text, struct Cheat* out) {
 		size_t const length = strcspn(text, "+ ");
 		if (length) {
 			struct Cheat c;
-			bool ok = false;
-			if (!parIsGenie && hexDigits(text, length) == 8 && !strncmp(text, "00", 2)) {
-				unsigned address, value;
-				sscanf(text + 2, "%4x%2x", &address, &value);
-				c = (struct Cheat) { (uint16_t) address, (uint8_t) value, -1 };
-				ok = true;
-			} else if (!parIsGenie && hexDigits(text, length) == 4) {
-				unsigned address, value;
-				sscanf(text, "%2x%2x", &address, &value);
-				c = (struct Cheat) { (uint16_t) address, (uint8_t) value, -1 };
-				ok = true;
-			} else if (nesCheatParse(text, length, &c)) {
-				ok = parIsGenie ? c.address >= 0x8000 : c.address < 0x8000 && c.compare < 0;
-			}
+			bool const ok = nesCheatParse(text, length, &c) && (parIsGenie ? c.address >= 0x8000 : c.address < 0x8000 && c.compare < 0);
 			if (!ok || count >= cartSlots()) {
 				return -1;
 			}
@@ -3684,6 +3689,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	sub.exactPpu = nes.exactPpu;
 	sub.dotPpu = nes.dotPpu;
 	nes.powerRam = sub.powerRam = optionChoice(environ_cb, "arq_nes_power_ram", powerRamChoices, 4, POWER_RAM_MOSTLY_00);
+	nes.powerClock = sub.powerClock = optionIs(environ_cb, "arq_nes_power_alignment", "Alternate") ? 2 : 0;
 	nes.emulatorRules = sub.emulatorRules = optionChoice(environ_cb, "arq_nes_emulator_rules", emulatorRulesChoices, 3, EMULATOR_RULES_AUTO);
 	sub.audioOut = subAudio;
 	sub.audioCapacity = sizeof(subAudio) / sizeof(subAudio[0]);
