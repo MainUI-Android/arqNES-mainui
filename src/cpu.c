@@ -10,8 +10,9 @@
 
 enum { FLAG_C = 1, FLAG_Z = 2, FLAG_I = 4, FLAG_D = 8, FLAG_B = 16, FLAG_U = 32, FLAG_V = 64, FLAG_N = 128 };
 
-// The half-dot PPU through lag master clocks: a dot's full step on its first clock, the half step on its third
-static void exactCatchUp(struct NES* nes, int lag) {
+// The half-dot PPU through lag master clocks: a dot's full step on its first clock, the half step on its third.
+// Compiled on its own with all it calls inside, so how fast it is doesn't hang on the size of the fast PPU's code.
+static __attribute__((noinline, flatten)) void exactCatchUp(struct NES* nes, int lag) {
 	uint64_t clock = nes->ppuTick;
 	int phase = nes->ppuClock, cpuPhase = nes->ppuCpuClock;
 	int const period = nes->ppuPeriod, cpuPeriod = nes->cpuPeriod;
@@ -1389,4 +1390,343 @@ void cpuStep(struct NES* nes) {
 
 void cpuSettle(struct NES* nes) {
 	quietSettle(nes);
+}
+
+// A burst: instructions one after another while the quiet budget covers the longest, each as cpuStep() would run it: with
+// nothing to look at between two cycles only the bus' last address and value are kept. One that touches
+// anything but RAM below $0800 or plain PRG, that can let an interrupt in or that is rare is cpuStep()'s,
+// as is one whose bytes come from the last two of a page.
+enum { LONGEST_INSTRUCTION = 8 };
+
+static __attribute__((noinline)) void cpuBurst(struct NES* nes) {
+	struct Cpu* cpu = &nes->cpu;
+	uint8_t* const ram = nes->ram;
+	unsigned const hooks = nes->readHooks | nes->cheatPages;
+	int budget = nes->quietBudget;
+	unsigned pc = cpu->pc, bus = cpu->addressBus;
+	uint8_t a = cpu->a, x = cpu->x, y = cpu->y, s = cpu->s, data = cpu->openBus;
+	// Z is a low byte of 0, N either's bit 7 (BIT takes them from two values)
+	unsigned zn = (cpu->p & FLAG_Z ? 0 : 1) | (cpu->p & FLAG_N) << 8;
+	unsigned carry = cpu->p & FLAG_C, overflow = cpu->p & FLAG_V;
+	uint8_t rest = cpu->p & ~(FLAG_Z | FLAG_N | FLAG_C | FLAG_V);
+	const uint8_t* code = NULL;
+	unsigned base = 0, span = 0;
+	const uint8_t* op;
+	uint8_t v;
+	static const void* const handlers[256] = {
+		&&leave, &&op01, &&leave, &&leave, &&leave, &&op05, &&op06, &&leave, &&leave, &&op09, &&op0A, &&leave, &&leave, &&op0D, &&op0E, &&leave,
+		&&op10, &&op11, &&leave, &&leave, &&leave, &&op15, &&op16, &&leave, &&op18, &&op19, &&leave, &&leave, &&leave, &&op1D, &&op1E, &&leave,
+		&&op20, &&op21, &&leave, &&leave, &&op24, &&op25, &&op26, &&leave, &&leave, &&op29, &&op2A, &&leave, &&op2C, &&op2D, &&op2E, &&leave,
+		&&op30, &&op31, &&leave, &&leave, &&leave, &&op35, &&op36, &&leave, &&op38, &&op39, &&leave, &&leave, &&leave, &&op3D, &&op3E, &&leave,
+		&&leave, &&op41, &&leave, &&leave, &&leave, &&op45, &&op46, &&leave, &&op48, &&op49, &&op4A, &&leave, &&op4C, &&op4D, &&op4E, &&leave,
+		&&op50, &&op51, &&leave, &&leave, &&leave, &&op55, &&op56, &&leave, &&leave, &&op59, &&leave, &&leave, &&leave, &&op5D, &&op5E, &&leave,
+		&&op60, &&op61, &&leave, &&leave, &&leave, &&op65, &&op66, &&leave, &&op68, &&op69, &&op6A, &&leave, &&op6C, &&op6D, &&op6E, &&leave,
+		&&op70, &&op71, &&leave, &&leave, &&leave, &&op75, &&op76, &&leave, &&op78, &&op79, &&leave, &&leave, &&leave, &&op7D, &&op7E, &&leave,
+		&&leave, &&op81, &&leave, &&leave, &&op84, &&op85, &&op86, &&leave, &&op88, &&leave, &&op8A, &&leave, &&op8C, &&op8D, &&op8E, &&leave,
+		&&op90, &&op91, &&leave, &&leave, &&op94, &&op95, &&op96, &&leave, &&op98, &&op99, &&op9A, &&leave, &&leave, &&op9D, &&leave, &&leave,
+		&&opA0, &&opA1, &&opA2, &&leave, &&opA4, &&opA5, &&opA6, &&leave, &&opA8, &&opA9, &&opAA, &&leave, &&opAC, &&opAD, &&opAE, &&leave,
+		&&opB0, &&opB1, &&leave, &&leave, &&opB4, &&opB5, &&opB6, &&leave, &&opB8, &&opB9, &&opBA, &&leave, &&opBC, &&opBD, &&opBE, &&leave,
+		&&opC0, &&opC1, &&leave, &&leave, &&opC4, &&opC5, &&opC6, &&leave, &&opC8, &&opC9, &&opCA, &&leave, &&opCC, &&opCD, &&opCE, &&leave,
+		&&opD0, &&opD1, &&leave, &&leave, &&leave, &&opD5, &&opD6, &&leave, &&opD8, &&opD9, &&leave, &&leave, &&leave, &&opDD, &&opDE, &&leave,
+		&&opE0, &&opE1, &&leave, &&leave, &&opE4, &&opE5, &&opE6, &&leave, &&opE8, &&opE9, &&opEA, &&leave, &&opEC, &&opED, &&opEE, &&leave,
+		&&opF0, &&opF1, &&leave, &&leave, &&leave, &&opF5, &&opF6, &&leave, &&leave, &&opF9, &&leave, &&leave, &&leave, &&opFD, &&opFE, &&leave,
+	};
+
+// Reads of RAM and plain PRG; the instruction is left to cpuStep() before anything has changed otherwise
+#define LOAD(value, address) do { \
+		unsigned const from = (address); \
+		if (from < 0x0800) { \
+			value = ram[from]; \
+		} else { \
+			const uint8_t* const page = nes->prgPages[from >> 12]; \
+			if (from < 0x6000 || !page || (hooks >> (from >> 12) & 1)) { \
+				goto leave; \
+			} \
+			value = page[from & 0xFFF]; \
+		} \
+	} while (0)
+// Each instruction goes straight on to the next one's code
+#define DISPATCH() do { \
+		if (budget < LONGEST_INSTRUCTION) { \
+			goto leave; \
+		} \
+		if (__builtin_expect(pc - base >= span, 0)) { \
+			goto page; \
+		} \
+		op = code + (pc - base); \
+		goto *handlers[op[0]]; \
+	} while (0)
+#define OP(opcode) op##opcode:
+#define NEXT(length, cycles) pc += (length); budget -= (cycles); DISPATCH()
+#define SET_ZN(value) zn = (uint8_t) (value)
+#define ZP op[1]
+#define ZPX (uint8_t) (op[1] + x)
+#define ZPY (uint8_t) (op[1] + y)
+#define ABS (op[1] | (unsigned) op[2] << 8)
+#define OPERATE(DO, address, length, cycles) { \
+		unsigned const at = (address); \
+		LOAD(v, at); \
+		bus = at; \
+		data = v; \
+		DO; \
+		NEXT(length, cycles); \
+	}
+#define OPERATE_IMM(DO) v = data = op[1]; bus = pc + 1; DO; NEXT(2, 2)
+#define INDEXED(DO, from, index, length, cycles) { \
+		unsigned const start = (from), at = (start + (index)) & 0xFFFF, crossed = (start ^ at) >> 8 & 1; \
+		if (crossed) { \
+			LOAD(v, (start & 0xFF00) | (at & 0xFF)); \
+		} \
+		LOAD(v, at); \
+		bus = at; \
+		data = v; \
+		DO; \
+		NEXT(length, (cycles) + (int) crossed); \
+	}
+#define POINTER(at) (ram[at] | ram[(uint8_t) ((at) + 1)] << 8)
+#define ALL_MODES(h, k, DO) \
+		op##h##9: OPERATE_IMM(DO); \
+		op##h##5: OPERATE(DO, ZP, 2, 3) \
+		op##k##5: OPERATE(DO, ZPX, 2, 4) \
+		op##h##D: OPERATE(DO, ABS, 3, 4) \
+		op##k##D: INDEXED(DO, ABS, x, 3, 4) \
+		op##k##9: INDEXED(DO, ABS, y, 3, 4) \
+		op##h##1: OPERATE(DO, POINTER(ZPX), 2, 6) \
+		op##k##1: INDEXED(DO, POINTER(op[1]), y, 2, 5)
+#define STORE_AT(value, address, length, cycles) { \
+		unsigned const at = (address); \
+		if (at >= 0x0800) { \
+			goto leave; \
+		} \
+		bus = at; \
+		ram[at] = data = (value); \
+		NEXT(length, cycles); \
+	}
+// (The indexed dummy read is of RAM too when the address is: a base above $0800 only gets there around $FFFF)
+#define STORE_INDEXED(value, from, index, length, cycles) { \
+		unsigned const start = (from); \
+		if (start >= 0x0800) { \
+			goto leave; \
+		} \
+		STORE_AT(value, start + (index), length, cycles) \
+	}
+#define MODIFY_AT(DO, address, length, cycles) { \
+		unsigned const at = (address); \
+		if (at >= 0x0800) { \
+			goto leave; \
+		} \
+		v = ram[at]; \
+		DO; \
+		SET_ZN(v); \
+		bus = at; \
+		ram[at] = data = v; \
+		NEXT(length, cycles); \
+	}
+#define MODIFY_MODES(h, k, DO) \
+		op##h##6: MODIFY_AT(DO, ZP, 2, 5) \
+		op##k##6: MODIFY_AT(DO, ZPX, 2, 6) \
+		op##h##E: MODIFY_AT(DO, ABS, 3, 6) \
+		op##k##E: if (ABS >= 0x0800) { goto leave; } MODIFY_AT(DO, ABS + x, 3, 7)
+#define IMPLIED(DO) data = op[1]; bus = pc + 1; DO; NEXT(1, 2)
+#define BRANCH(condition) { \
+		data = op[1]; \
+		bus = pc + 1; \
+		if (condition) { \
+			unsigned const next = pc + 2, to = (next + (int8_t) data) & 0xFFFF; \
+			bus = next; \
+			budget--; \
+			if ((to ^ next) & 0xFF00) { \
+				bus = (next & 0xFF00) | (to & 0xFF); \
+				budget--; \
+			} \
+			data = code[bus - base]; \
+			pc = to; \
+			NEXT(0, 2); \
+		} \
+		NEXT(2, 2); \
+	}
+#define ADD(value) { \
+		unsigned const with = (value); \
+		unsigned const sum = a + with + carry; \
+		carry = sum >> 8; \
+		overflow = (~(a ^ with) & (a ^ sum) & 0x80) >> 1; \
+		a = (uint8_t) sum; \
+		SET_ZN(a); \
+	}
+#define COMPARE(reg) carry = (reg) >= v; SET_ZN((reg) - v)
+#define DO_ORA a |= v; SET_ZN(a)
+#define DO_AND a &= v; SET_ZN(a)
+#define DO_EOR a ^= v; SET_ZN(a)
+#define DO_ADC ADD(v)
+#define DO_SBC ADD((uint8_t) ~v)
+#define DO_CMP COMPARE(a)
+#define DO_LDA a = v; SET_ZN(v)
+#define DO_LDX x = v; SET_ZN(v)
+#define DO_LDY y = v; SET_ZN(v)
+#define DO_ASL carry = v >> 7; v = (uint8_t) (v << 1)
+#define DO_LSR carry = v & 1; v >>= 1
+#define DO_ROL { unsigned const in = carry; carry = v >> 7; v = (uint8_t) (v << 1 | in); }
+#define DO_ROR { unsigned const in = carry; carry = v & 1; v = (uint8_t) (v >> 1 | in << 7); }
+
+	DISPATCH();
+page:
+	// Another page, or none this can run from
+	base = pc & 0xF000;
+	if (pc < 0x0800) {
+		code = ram;
+		span = 0x0800 - 2;
+	} else {
+		code = nes->prgPages[pc >> 12];
+		span = pc < 0x6000 || !code || (hooks >> (pc >> 12) & 1) ? 0 : 0x1000 - 2;
+	}
+	if (pc - base >= span) {
+		goto leave;
+	}
+	DISPATCH();
+
+		ALL_MODES(0, 1, DO_ORA)
+		ALL_MODES(2, 3, DO_AND)
+		ALL_MODES(4, 5, DO_EOR)
+		ALL_MODES(6, 7, DO_ADC)
+		ALL_MODES(A, B, DO_LDA)
+		ALL_MODES(C, D, DO_CMP)
+		ALL_MODES(E, F, DO_SBC)
+		OP(A2) OPERATE_IMM(DO_LDX);
+		OP(A6) OPERATE(DO_LDX, ZP, 2, 3)
+		OP(B6) OPERATE(DO_LDX, ZPY, 2, 4)
+		OP(AE) OPERATE(DO_LDX, ABS, 3, 4)
+		OP(BE) INDEXED(DO_LDX, ABS, y, 3, 4)
+		OP(A0) OPERATE_IMM(DO_LDY);
+		OP(A4) OPERATE(DO_LDY, ZP, 2, 3)
+		OP(B4) OPERATE(DO_LDY, ZPX, 2, 4)
+		OP(AC) OPERATE(DO_LDY, ABS, 3, 4)
+		OP(BC) INDEXED(DO_LDY, ABS, x, 3, 4)
+		OP(E0) OPERATE_IMM(COMPARE(x));
+		OP(E4) OPERATE(COMPARE(x), ZP, 2, 3)
+		OP(EC) OPERATE(COMPARE(x), ABS, 3, 4)
+		OP(C0) OPERATE_IMM(COMPARE(y));
+		OP(C4) OPERATE(COMPARE(y), ZP, 2, 3)
+		OP(CC) OPERATE(COMPARE(y), ABS, 3, 4)
+		OP(24) OPERATE(zn = (a & v) | (v & 0x80) << 8; overflow = v & FLAG_V, ZP, 2, 3)
+		OP(2C) OPERATE(zn = (a & v) | (v & 0x80) << 8; overflow = v & FLAG_V, ABS, 3, 4)
+
+		OP(85) STORE_AT(a, ZP, 2, 3)
+		OP(95) STORE_AT(a, ZPX, 2, 4)
+		OP(8D) STORE_AT(a, ABS, 3, 4)
+		OP(9D) STORE_INDEXED(a, ABS, x, 3, 5)
+		OP(99) STORE_INDEXED(a, ABS, y, 3, 5)
+		OP(81) STORE_AT(a, POINTER(ZPX), 2, 6)
+		OP(91) STORE_INDEXED(a, POINTER(op[1]), y, 2, 6)
+		OP(86) STORE_AT(x, ZP, 2, 3)
+		OP(96) STORE_AT(x, ZPY, 2, 4)
+		OP(8E) STORE_AT(x, ABS, 3, 4)
+		OP(84) STORE_AT(y, ZP, 2, 3)
+		OP(94) STORE_AT(y, ZPX, 2, 4)
+		OP(8C) STORE_AT(y, ABS, 3, 4)
+
+		MODIFY_MODES(0, 1, DO_ASL)
+		MODIFY_MODES(4, 5, DO_LSR)
+		MODIFY_MODES(2, 3, DO_ROL)
+		MODIFY_MODES(6, 7, DO_ROR)
+		MODIFY_MODES(C, D, v--)
+		MODIFY_MODES(E, F, v++)
+		OP(0A) IMPLIED(v = a; DO_ASL; a = v; SET_ZN(a));
+		OP(4A) IMPLIED(v = a; DO_LSR; a = v; SET_ZN(a));
+		OP(2A) IMPLIED(v = a; DO_ROL; a = v; SET_ZN(a));
+		OP(6A) IMPLIED(v = a; DO_ROR; a = v; SET_ZN(a));
+
+		OP(AA) IMPLIED(x = a; SET_ZN(x));
+		OP(A8) IMPLIED(y = a; SET_ZN(y));
+		OP(8A) IMPLIED(a = x; SET_ZN(a));
+		OP(98) IMPLIED(a = y; SET_ZN(a));
+		OP(BA) IMPLIED(x = s; SET_ZN(x));
+		OP(9A) IMPLIED(s = x);
+		OP(E8) IMPLIED(x++; SET_ZN(x));
+		OP(CA) IMPLIED(x--; SET_ZN(x));
+		OP(C8) IMPLIED(y++; SET_ZN(y));
+		OP(88) IMPLIED(y--; SET_ZN(y));
+		OP(18) IMPLIED(carry = 0);
+		OP(38) IMPLIED(carry = 1);
+		OP(B8) IMPLIED(overflow = 0);
+		OP(78) IMPLIED(rest |= FLAG_I);
+		OP(D8) IMPLIED(rest &= ~FLAG_D);
+		OP(EA) IMPLIED((void) 0);
+
+		OP(48)
+			bus = 0x100 | s--;
+			ram[bus] = data = a;
+			NEXT(1, 3);
+		OP(68)
+			bus = 0x100 | ++s;
+			a = data = ram[bus];
+			SET_ZN(a);
+			NEXT(1, 4);
+		OP(4C)
+			// (One to itself waits for an interrupt: idleJump())
+			if (ABS == pc) {
+				goto leave;
+			}
+			bus = pc + 2;
+			data = op[2];
+			pc = ABS;
+			NEXT(0, 3);
+		OP(20)
+			// (Code in RAM could be under the stack)
+			if (code == ram) {
+				goto leave;
+			}
+			ram[0x100 | s--] = (uint8_t) ((pc + 2) >> 8);
+			ram[0x100 | s--] = (uint8_t) (pc + 2);
+			bus = pc + 2;
+			data = op[2];
+			pc = ABS;
+			NEXT(0, 6);
+		OP(60) {
+			unsigned const to = ram[0x100 | (uint8_t) (s + 1)] | ram[0x100 | (uint8_t) (s + 2)] << 8;
+			LOAD(v, to);
+			s += 2;
+			bus = to;
+			data = v;
+			pc = (to + 1) & 0xFFFF;
+			NEXT(0, 6);
+		}
+		OP(6C) {
+			unsigned const at = ABS, high = (at & 0xFF00) | ((at + 1) & 0xFF);
+			uint8_t low;
+			LOAD(low, at);
+			LOAD(v, high);
+			bus = high;
+			data = v;
+			pc = low | v << 8;
+			NEXT(0, 5);
+		}
+
+		OP(10) BRANCH(!(zn & 0x8080))
+		OP(30) BRANCH(zn & 0x8080)
+		OP(50) BRANCH(!overflow)
+		OP(70) BRANCH(overflow)
+		OP(90) BRANCH(!carry)
+		OP(B0) BRANCH(carry)
+		OP(D0) BRANCH(zn & 0xFF)
+		OP(F0) BRANCH(!(zn & 0xFF))
+leave:
+	if (budget == nes->quietBudget) {
+		return;
+	}
+	nes->quietBudget = budget;
+	cpu->pc = (uint16_t) pc;
+	cpu->a = a;
+	cpu->x = x;
+	cpu->y = y;
+	cpu->s = s;
+	cpu->p = rest | carry | overflow | (zn & 0xFF ? 0 : FLAG_Z) | (zn & 0x8080 ? FLAG_N : 0);
+	cpu->addressBus = (uint16_t) bus;
+	cpu->openBus = cpu->internalBus = data;
+}
+
+void cpuRun(struct NES* nes) {
+	if (nes->quietBudget >= LONGEST_INSTRUCTION && !nes->cpu.opcodeSwap && !nes->cpu.jammed) {
+		cpuBurst(nes);
+	}
+	cpuStep(nes);
 }
