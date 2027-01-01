@@ -530,6 +530,17 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How two thumbs type on the on-screen keyboard. Buttons, for a controller without sticks: the D-pad moves over the "
 		"left half and A, B, X and Y over the right, and L and R type.",
 		NULL, "input", { { "Sticks", NULL }, { "Buttons", NULL }, { NULL, NULL } }, "Sticks" },
+	{ "arq_nes_osk_type", "Keyboard Typing Buttons", NULL,
+		"Which buttons press the on-screen keyboard's highlighted keys. Auto is L2 and R2 with sticks, and L and R with "
+		"Two-Thumb Typing on Buttons. The other two then do what these did.",
+		NULL, "input", { { "auto", "Auto" }, { "l_r", "L and R" }, { "l2_r2", "L2 and R2" }, { NULL, NULL } }, "auto" },
+	{ "arq_nes_osk_opacity", "Keyboard Opacity", NULL,
+		"How much of the picture the on-screen keyboard's keys hide.",
+		NULL, "input", { OSK_OPACITY_VALUES, { NULL, NULL } }, "50" },
+	{ "arq_nes_osk_place", "Keyboard Position", NULL,
+		"Where on the picture the on-screen keyboard opens. R3, or a touch on the arrow in its corner, moves it to the other "
+		"end. A mahjong panel opens at the top, as the player's tiles are at the bottom.",
+		NULL, "input", { { "bottom", "Bottom" }, { "top", "Top" }, { NULL, NULL } }, "bottom" },
 	{ "arq_nes_turbo_period", "Turbo Button Period", NULL,
 		"Frames per press while a turbo button is held: X for A, Y for B.",
 		NULL, "input", { { NULL, NULL } }, "4" },
@@ -1114,7 +1125,7 @@ unsigned retro_api_version(void) {
 
 void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
-	info->library_version = "1.10.1";
+	info->library_version = "1.11";
 	info->need_fullpath = false;
 #ifdef ARQ_NES_ARCADE
 	// The arcade build takes archives unopened, so MAME's sets (and their parents') open here
@@ -1186,6 +1197,7 @@ static bool genieOverFits(void);
 static bool genieOverPut(bool on);
 static bool playingNsf;
 static bool keyboardWanted = true; // the on-screen one, by its option
+static bool keyboardAtTop;
 static enum KeyPages keyboardPlugged(void);
 
 // Shows only the options that do something for the game loaded, with the controllers plugged in and
@@ -1218,6 +1230,9 @@ static bool showOptions(void) {
 		{ "arq_nes_pan_cart", !loaded || cartSound() },
 		{ "arq_nes_osk", !loaded || keyboardPlugged() != KEYPAGES_NONE },
 		{ "arq_nes_osk_thumbs", !loaded || (keyboardWanted && keyboardPlugged() != KEYPAGES_NONE) },
+		{ "arq_nes_osk_type", !loaded || (keyboardWanted && keyboardPlugged() != KEYPAGES_NONE) },
+		{ "arq_nes_osk_opacity", !loaded || (keyboardWanted && keyboardPlugged() != KEYPAGES_NONE) },
+		{ "arq_nes_osk_place", !loaded || (keyboardWanted && keyboardPlugged() != KEYPAGES_NONE && keyboardPlugged() != KEYPAGES_MAHJONG) },
 		{ "arq_nes_zapper_aim", zapper },
 		{ "arq_nes_zapper_sensitivity", zapper && !optionIs(environ_cb, "arq_nes_zapper_aim", "Light gun") },
 		{ "arq_nes_stick_invert", motion },
@@ -1333,7 +1348,6 @@ static void saveBlockSync(void) {
 static int turboPeriod = 4;
 static bool allowOpposing;
 static bool leftStickDpad;
-static unsigned turboFrame;
 static int fourPlayers, expansion, zapperAim, zapperSpeed = 100;
 static int motionSensor, motionSpeed = 100, motionRotation, stickInvert, motionInvert;
 static bool motionWhole;
@@ -1390,6 +1404,11 @@ static void readInputOptions(void) {
 	fourPlayers = optionChoice(environ_cb, "arq_nes_four_players", fourPlayerChoices, 4, AUTO);
 	keyboardWanted = optionChoice(environ_cb, "arq_nes_osk", onOffChoices, 2, 1);
 	oskPadThumbs(optionIs(environ_cb, "arq_nes_osk_thumbs", "Buttons"));
+	oskTypeWith(optionIs(environ_cb, "arq_nes_osk_type", "l_r") ? OSK_TYPE_L_R
+		: optionIs(environ_cb, "arq_nes_osk_type", "l2_r2") ? OSK_TYPE_L2_R2 : OSK_TYPE_AUTO);
+	const char* const hides = optionValue(environ_cb, "arq_nes_osk_opacity");
+	oskOpacity(hides ? (unsigned) atoi(hides) : 50);
+	keyboardAtTop = optionIs(environ_cb, "arq_nes_osk_place", "top");
 	zapperAim = optionChoice(environ_cb, "arq_nes_zapper_aim", aimChoices, 4, AIM_STICK_PAN);
 	motionRotation = optionChoice(environ_cb, "arq_nes_motion_rotation", rotationChoices, 4, 0);
 	stickInvert = optionChoice(environ_cb, "arq_nes_stick_invert", invertChoices, 4, 0);
@@ -1429,9 +1448,10 @@ static uint8_t readPad(unsigned port) {
 		}
 	}
 	// Turbo A and B: held for the first half of each period, up to 15 frames (X and Y are a set's own
-	// buttons on the sets with more, and Y is one of the RacerMate bike's)
+	// buttons on the sets with more, and Y is one of the RacerMate bike's). Counted by the console's own
+	// frames, which states hold: netplay's players and run-ahead press on the same ones.
 	bool const bike = port < 2 && nes.input.device[port] == DEVICE_RACERMATE;
-	if (turboPeriod && !extraButtons && !bike && turboFrame % (unsigned) turboPeriod < (unsigned) (turboPeriod / 2 < 15 ? turboPeriod / 2 : 15)) {
+	if (turboPeriod && !extraButtons && !bike && (int) (nes.ppu.frame % (unsigned) turboPeriod) < (turboPeriod / 2 < 15 ? turboPeriod / 2 : 15)) {
 		if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X)) {
 			pad |= 0x01;
 		}
@@ -2027,26 +2047,14 @@ static void offerKeyboard(void) {
 	keyPagesUse(keyboardWanted ? keyboardPlugged() : KEYPAGES_NONE);
 }
 
-// The mahjong panel goes over the top of the picture, as a hand's tiles are along its bottom: how far down
-// the keyboard, which draws and is touched at the bottom, has been moved up, in rows of the picture's
-static unsigned keyboardMoved, keyboardHeight;
-
-static int16_t RETRO_CALLCONV keyboardInput(unsigned port, unsigned device, unsigned index, unsigned id) {
-	int16_t const value = frontendInput(port, device, index, id);
-	if (!keyboardMoved || device != RETRO_DEVICE_POINTER || (id != RETRO_DEVICE_ID_POINTER_Y && id != RETRO_DEVICE_ID_POINTER_PRESSED)) {
-		return value;
-	}
-	int const y = id == RETRO_DEVICE_ID_POINTER_Y ? value : frontendInput(port, device, index, RETRO_DEVICE_ID_POINTER_Y);
-	int const moved = y + (int) (keyboardMoved * 0xFFFF / keyboardHeight);
-	return id == RETRO_DEVICE_ID_POINTER_Y ? (int16_t) (moved < 0x7FFF ? moved : 0x7FFF) : (int16_t) (value && moved <= 0x7FFF);
-}
-
 static void updateKeyboard(void) {
 	offerKeyboard();
+	// The mahjong panel goes over the top of the picture, as a hand's tiles are along its bottom
+	oskAtTop(keyboardAtTop || keyboardPlugged() == KEYPAGES_MAHJONG);
 	if (oskHas()) {
 		// (L3 changes a disk's side)
 		unsigned const opens = nes.cart.diskSides ? RETRO_DEVICE_ID_JOYPAD_R3 : RETRO_DEVICE_ID_JOYPAD_L3;
-		oskUpdate(oskButtons(keyboardInput, 0, frontendInput(0, RETRO_DEVICE_JOYPAD, 0, opens)));
+		oskUpdate(oskButtons(frontendInput, 0, frontendInput(0, RETRO_DEVICE_JOYPAD, 0, opens)));
 	}
 }
 
@@ -2058,25 +2066,9 @@ static void pressKey(const struct OskKey* key) {
 	}
 }
 
-static void drawKeyboard(uint16_t* frame, unsigned stride, unsigned width, unsigned height) {
-	keyboardMoved = 0;
-	keyboardHeight = height;
-	if (keyboardPlugged() != KEYPAGES_MAHJONG || !oskOpen()) {
-		oskDraw(frame, stride, width, height);
-		return;
-	}
-	// Once for where it starts, then over the rows it goes over
-	static uint16_t moved[2 * COMPOSITE_WIDTH * NES_HEIGHT];
-	unsigned const first = oskDraw(moved, width, width, height);
-	for (unsigned y = first; y < height; y++) {
-		memcpy(&moved[y * width], &frame[(y - first) * stride], width * sizeof(uint16_t));
-	}
-	oskDraw(moved, width, width, height);
-	for (unsigned y = first; y < height; y++) {
-		memcpy(&frame[(y - first) * stride], &moved[y * width], width * sizeof(uint16_t));
-	}
-	keyboardMoved = first;
-}
+// The device whose state is in the keyboard's place, by number; whichever is plugged in, once a state is loaded
+enum { STORED_BY_STATE = 0xFF };
+static uint8_t stored;
 
 static void readDevices(void) {
 	struct InputConfig* in = &nes.input;
@@ -2147,7 +2139,7 @@ static void readDevices(void) {
 		for (unsigned port = 0; port < 2; port++) {
 			// With a Zapper in the port, its controller still drops the coins
 			bool held = (in->device[port] == DEVICE_PAD ? nes.pads[port] : readPad(port)) & 0x04;
-			coinFrames[port] = held ? coinFrames[port] + 1 : 0;
+			coinFrames[port] = held ? coinFrames[port] + (coinFrames[port] < 0xFF) : 0;
 			in->vsCoin[port] = held && coinFrames[port] <= 4;
 			nes.pads[port] = (nes.pads[port] & ~0x0C) | (nes.pads[port] & 0x08) >> 1;
 		}
@@ -2157,7 +2149,7 @@ static void readDevices(void) {
 		for (unsigned port = 0; nes.dual && port < 2; port++) {
 			uint8_t pad = readPad(port + 2);
 			bool held = pad & 0x04;
-			coinFrames[port + 2] = held ? coinFrames[port + 2] + 1 : 0;
+			coinFrames[port + 2] = held ? coinFrames[port + 2] + (coinFrames[port + 2] < 0xFF) : 0;
 			sub.input.device[port] = !port && in->device[0] == DEVICE_ZAPPER ? DEVICE_ZAPPER : DEVICE_PAD;
 			sub.input.vsCoin[port] = held && coinFrames[port + 2] <= 4;
 			sub.pads[port] = (pad & ~0x0C) | (pad & 0x08) >> 1;
@@ -2172,7 +2164,7 @@ static void readDevices(void) {
 	if (nes.cart.mapper == CABINET_MAPPER && !nes.cart.vs) {
 		// The games use Select, so L3 drops the coin, or presses a store display's Game Select
 		bool held = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
-		coinFrames[0] = held ? coinFrames[0] + 1 : 0;
+		coinFrames[0] = held ? coinFrames[0] + (coinFrames[0] < 0xFF) : 0;
 		in->vsCoin[0] = held && coinFrames[0] <= 4;
 	}
 	in->powerPad = 0;
@@ -2252,12 +2244,13 @@ static void readDevices(void) {
 			break;
 		}
 	}
-	// The devices kept in the keyboard's place start from nothing as they're plugged in
-	static uint8_t stored;
+	// The devices kept in the keyboard's place start from nothing as they're plugged in, but go on from a state
 	uint8_t const store = !inputUsesStore(&nes) ? 0 : in->expansion == EXPANSION_BARCODE ? 1 : in->device[0] > DEVICE_SUBOR_MOUSE ? in->device[0] : in->device[1];
 	if (store != stored) {
+		if (stored != STORED_BY_STATE) {
+			memset(nes.keys, 0, sizeof(nes.keys));
+		}
 		stored = store;
-		memset(nes.keys, 0, sizeof(nes.keys));
 	}
 	if (in->device[0] == DEVICE_U_FORCE) {
 		readUForce();
@@ -2382,6 +2375,7 @@ static void runNsf(void) {
 // datach.txt in the system folder, one to a line, or any valid one, as games take a product's barcode
 static unsigned barcodeLine;
 static bool lastSwipe;
+static unsigned diskIndex; // the side in the drive, or the last one that was
 
 static void swipeBarcode(void) {
 	bool held = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
@@ -2423,8 +2417,8 @@ static void swipeBarcode(void) {
 		}
 	}
 	if (!code[0]) {
-		static uint32_t seed = 1;
-		seed = seed * 1103515245 + 12345 + turboFrame;
+		// From the console's frame, as every player in netplay has to swipe the same code
+		uint32_t seed = (uint32_t) nes.ppu.frame * 1103515245 + 12345;
 		for (int i = 0; i < 12; i++) {
 			code[i] = (char) ('0' + (seed >> (i + 8)) % 10);
 			seed = seed * 1103515245 + 12345;
@@ -2436,6 +2430,66 @@ static void swipeBarcode(void) {
 	snprintf(text, sizeof(text), (battler ? barcodeSend(&nes, code) : datachSwipe(&nes, code)) ? "Barcode %s swiped" : "%s isn't an EAN-13 or EAN-8 barcode", code);
 	struct retro_message message = { text, 180 };
 	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+}
+
+// What reading the controls goes by from one frame to the next, so netplay's and run-ahead's repeated
+// frames read them alike: how long coins have been held, L3's last press, the disk's side, the next barcode and the aim
+enum { CONTROLS = 15, CONTROLS_STATE_SIZE = 8 + CONTROLS * 4 };
+static const char controlsMagic[8] = "CONTROL";
+
+static void resetControls(void) {
+	memset(coinFrames, 0, sizeof(coinFrames));
+	lastSwipe = false;
+	barcodeLine = 0;
+	touchX = touchY = touchFrames = 0;
+	crossX = 128 << 8;
+	crossY = 120 << 8;
+	stickX = -1;
+	stickY = 0;
+	motionX = motionY = 0;
+	motionLastX = motionLastY = 0;
+	diskIndex = fdsSide(&nes) > 0 ? (unsigned) fdsSide(&nes) : 0;
+}
+
+static void controlsSave(uint8_t* out) {
+	int32_t values[CONTROLS] = { (int32_t) (coinFrames[0] | coinFrames[1] << 8 | coinFrames[2] << 16 | coinFrames[3] << 24),
+		lastSwipe, (int32_t) barcodeLine, touchX, touchY, touchFrames, crossX, crossY, stickX, stickY,
+		0, 0, motionLastX, motionLastY, (int32_t) diskIndex };
+	memcpy(&values[10], &motionX, sizeof(motionX));
+	memcpy(&values[11], &motionY, sizeof(motionY));
+	_Static_assert(sizeof(controlsMagic) + sizeof(values) == CONTROLS_STATE_SIZE, "the controls' state fits");
+	memcpy(out, controlsMagic, sizeof(controlsMagic));
+	memcpy(out + sizeof(controlsMagic), values, sizeof(values));
+}
+
+static int within(int32_t value, int least, int most) {
+	return value < least ? least : value > most ? most : value;
+}
+
+static void controlsLoad(const uint8_t* in) {
+	int32_t values[CONTROLS];
+	memcpy(values, in + sizeof(controlsMagic), sizeof(values));
+	for (int i = 0; i < 4; i++) {
+		coinFrames[i] = (uint32_t) values[0] >> (i * 8) & 0xFF;
+	}
+	int const acrossMost = 2 * NES_WIDTH << 8, downMost = NES_HEIGHT << 8;
+	lastSwipe = values[1] != 0;
+	barcodeLine = (unsigned) values[2];
+	touchX = within(values[3], -0x8000, 0x7FFF);
+	touchY = within(values[4], -0x8000, 0x7FFF);
+	touchFrames = within(values[5], 0, 30);
+	crossX = within(values[6], 0, acrossMost);
+	crossY = within(values[7], 0, downMost);
+	stickX = within(values[8], -1, acrossMost);
+	stickY = within(values[9], 0, downMost);
+	// fmaxf also turns a damaged state's NaN into a number
+	memcpy(&motionX, &values[10], sizeof(motionX));
+	memcpy(&motionY, &values[11], sizeof(motionY));
+	motionX = fminf(0x7FFF, fmaxf(-0x7FFF, motionX));
+	motionY = fminf(0x7FFF, fmaxf(-0x7FFF, motionY));
+	motionLastX = within(values[12], -0x7FFF, 0x7FFF);
+	motionLastY = within(values[13], -0x7FFF, 0x7FFF);
+	diskIndex = nes.cart.diskSides ? (unsigned) within(values[14], 0, nes.cart.diskSides - 1) : 0;
 }
 
 // The board's LCD, the picture's shape following it when it changes: a window on the picture, or the
@@ -2531,7 +2585,6 @@ void retro_run(void) {
 		parWriteSave(false);
 	}
 	input_poll_cb();
-	turboFrame++;
 	updateKeyboard();
 	readDevices();
 	readFastForward();
@@ -2638,7 +2691,7 @@ void retro_run(void) {
 		shown = turned;
 		stride = width;
 	}
-	drawKeyboard(shown, (unsigned) stride, (unsigned) width, (unsigned) height);
+	oskDraw(shown, (unsigned) stride, (unsigned) width, (unsigned) height);
 	video_cb(shown, (unsigned) width, (unsigned) height, (size_t) stride * sizeof(uint16_t));
 	if (nes.audioCount) {
 		audio_batch_cb(nes.audioOut, nes.audioCount / 2);
@@ -3473,8 +3526,6 @@ static bool isDisk(const uint8_t* data, size_t size) {
 }
 
 // Disk sides for the frontend's disk menu; the core also turns to the side the BIOS asks for
-static unsigned diskIndex;
-
 static bool setEjectState(bool ejected) {
 	if (ejected) {
 		int side = fdsSide(&nes);
@@ -3881,6 +3932,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	playingNsf = nes.board == &boardNsf;
 	songFrames = 0;
 	lastNsfPad = 0;
+	resetControls();
 	loaded = true;
 	size_t boardRam;
 	// The game on top keeps its save itself (parWriteSave)
@@ -3938,9 +3990,9 @@ static size_t machineStateSize(void) {
 	return nes.dual ? nesStateSize(&nes) + nesStateSize(&sub) + sizeof(vsShared) + 2 * sizeof(subPicture) : nesStateSize(&nes);
 }
 
-// The on-screen keyboard's comes last, whether or not the game has one
+// The controls' part comes after the machine's, and the on-screen keyboard's last, whether or not the game has one
 size_t retro_serialize_size(void) {
-	return loaded ? machineStateSize() + OSK_STATE_SIZE : 0;
+	return loaded ? machineStateSize() + CONTROLS_STATE_SIZE + OSK_STATE_SIZE : 0;
 }
 
 bool retro_serialize(void* data, size_t size) {
@@ -3949,7 +4001,8 @@ bool retro_serialize(void* data, size_t size) {
 		return false;
 	}
 	size = machineStateSize();
-	oskSave((uint8_t*) data + size);
+	controlsSave((uint8_t*) data + size);
+	oskSave((uint8_t*) data + size + CONTROLS_STATE_SIZE);
 	if (!nes.dual) {
 		return nesSaveState(&nes, data, size);
 	}
@@ -3994,13 +4047,25 @@ bool retro_unserialize(const void* data, size_t size) {
 	size_t const keyboardSize = size >= OSK_STATE_SIZE && !memcmp(keyboard + size - OSK_STATE_SIZE, "OSK", 3) ? OSK_STATE_SIZE : 0;
 	size -= keyboardSize;
 	keyboard += size;
+	// The controls' part, which 1.10's and older don't have either
+	const uint8_t* controls = NULL;
+	if (size >= CONTROLS_STATE_SIZE && !memcmp(keyboard - CONTROLS_STATE_SIZE, controlsMagic, sizeof(controlsMagic))) {
+		size -= CONTROLS_STATE_SIZE;
+		controls = keyboard - CONTROLS_STATE_SIZE;
+	}
 	// A state from before version 2 has another size too, the one its build gave for this game
 	uint8_t* const upgraded = nesStateUpgrade(&nes, data, &size);
 	bool const ok = loadState(upgraded ? upgraded : data, size);
 	free(upgraded);
 	if (ok) {
 		offerKeyboard();
+		stored = STORED_BY_STATE;
 		oskLoad(keyboard, keyboardSize);
+		if (controls) {
+			controlsLoad(controls);
+		} else {
+			resetControls();
+		}
 	}
 	return ok;
 }
